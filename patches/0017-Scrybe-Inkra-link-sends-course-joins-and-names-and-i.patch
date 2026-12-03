@@ -1,8 +1,8 @@
-From 13888bdd934226316523c786bd85d9779086c0a2 Mon Sep 17 00:00:00 2001
+From 2e7abdae8c8f28aa058fea06ffad72b09d5d4492 Mon Sep 17 00:00:00 2001
 From: Scrybe Solutions <rj@scrybesolutions.com>
 Date: Wed, 2 Dec 2026 21:16:22 -0800
-Subject: [PATCH] Scrybe: Inkra link sends course joins and names, and invites
- clients Inkra staff put on linked programs
+Subject: [PATCH 17/19] Scrybe: Inkra link sends course joins and names, and
+ invites clients Inkra staff put on linked programs
 
 ---
  apps/api/src/routes/scrybe/inkra-link.ts | 124 +++++++++++++++++++----

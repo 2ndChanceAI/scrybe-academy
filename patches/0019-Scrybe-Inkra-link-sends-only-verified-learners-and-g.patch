@@ -1,0 +1,133 @@
+From 5e0f37d5603043eaf77b8bce6bae1fca1b5714aa Mon Sep 17 00:00:00 2001
+From: Scrybe Solutions <dev@scrybesolutions.com>
+Date: Wed, 2 Dec 2026 23:31:29 -0800
+Subject: [PATCH 19/19] Scrybe: Inkra link sends only verified learners, and
+ goal types instead of goal titles
+
+Unverified sign-ups could use a client's email and put results on that client's Inkra record.
+Goal titles are written by participants and can hold amounts or private details.
+---
+ apps/api/src/routes/scrybe/inkra-link.ts | 50 ++++++++++++++++++++----
+ 1 file changed, 42 insertions(+), 8 deletions(-)
+
+diff --git a/apps/api/src/routes/scrybe/inkra-link.ts b/apps/api/src/routes/scrybe/inkra-link.ts
+index 7c265d2b..24b552c9 100644
+--- a/apps/api/src/routes/scrybe/inkra-link.ts
++++ b/apps/api/src/routes/scrybe/inkra-link.ts
+@@ -118,11 +118,18 @@ const n = (v: unknown) => (v == null || v === '' || Number.isNaN(Number(v)) ? nu
+ const s = (v: unknown) => (v == null || v === '' ? null : String(v));
+ const iso = (v: unknown) => new Date(String(v)).toISOString();
+ const nameParts = (full: unknown) => {
+-  const [first, ...rest] = String(full ?? '').trim().split(/\s+/);
++  const [first, ...rest] = String(full ?? '')
++    .trim()
++    .split(/\s+/);
+   return { firstName: first || null, lastName: rest.join(' ') || null };
+ };
+ 
+-function outcome(kind: Outcome['payload']['kind'], version: string, r: Record<string, unknown>, extra: Partial<Outcome['payload']>): Outcome {
++function outcome(
++  kind: Outcome['payload']['kind'],
++  version: string,
++  r: Record<string, unknown>,
++  extra: Partial<Outcome['payload']>
++): Outcome {
+   const eventKey = `outcome:${kind}:${r.id}:${version}`.slice(0, 120);
+   return {
+     event_key: eventKey,
+@@ -174,7 +181,9 @@ export async function collectOutcomes(orgId: string, since: string, credit: Cred
+       where sb.status_id = 3 and sb.updated_at > ${since}`)
+   );
+   for (const r of exercises)
+-    out.push(outcome('exercise', `${n(r.score)}`, r, { score: n(r.score), maxScore: n(r.max_score), status: 'graded' }));
++    out.push(
++      outcome('exercise', `${n(r.score)}`, r, { score: n(r.score), maxScore: n(r.max_score), status: 'graded' })
++    );
+ 
+   const attendance = rows<Record<string, unknown>>(
+     await db.execute(sql`
+@@ -187,7 +196,8 @@ export async function collectOutcomes(orgId: string, since: string, credit: Cred
+       left join lesson l on l.id = ga.lesson_id
+       where coalesce(ga.updated_at, ga.created_at) > ${since}`)
+   );
+-  for (const r of attendance) out.push(outcome('attendance', r.is_present ? 'present' : 'absent', r, { present: Boolean(r.is_present) }));
++  for (const r of attendance)
++    out.push(outcome('attendance', r.is_present ? 'present' : 'absent', r, { present: Boolean(r.is_present) }));
+ 
+   const certificates = rows<Record<string, unknown>>(
+     await db.execute(sql`
+@@ -197,11 +207,14 @@ export async function collectOutcomes(orgId: string, since: string, credit: Cred
+       join profile p on p.id = ci.profile_id
+       where ci.issued_at > ${since}`)
+   );
+-  for (const r of certificates) out.push(outcome('certificate', String(r.status ?? 'issued'), r, { status: s(r.status) ?? 'issued' }));
++  for (const r of certificates)
++    out.push(outcome('certificate', String(r.status ?? 'issued'), r, { status: s(r.status) ?? 'issued' }));
+ 
+   // Credit: participant choice unless the program shares it because a grant requires it.
+   const share =
+-    credit === 'program' ? sql`'full'` : sql`coalesce((select cs.share from scrybe_credit_consent cs where cs.organization_id = ${orgId} and cs.profile_id = p.id), 'none')`;
++    credit === 'program'
++      ? sql`'full'`
++      : sql`coalesce((select cs.share from scrybe_credit_consent cs where cs.organization_id = ${orgId} and cs.profile_id = p.id), 'none')`;
+   const credits = rows<Record<string, unknown>>(
+     await db.execute(sql`
+       select m.id, m.created_at as at, p.email, m.kind as item_title, m.score, ${share} as share
+@@ -217,7 +230,10 @@ export async function collectOutcomes(orgId: string, since: string, credit: Cred
+   const goals = rows<Record<string, unknown>>(
+     await db.execute(sql`
+       select gl.id, greatest(gl.created_at, gl.completed_at, (select max(k.created_at) from scrybe_goal_checkin k where k.goal_id = gl.id)) as at,
+-             p.email, gl.title as item_title, gl.status,
++             p.email,
++             -- The participant's own goal title can hold amounts or private details, so only the goal type is sent.
++             case gl.kind when 'card' then 'Secured card goal' when 'loan' then 'Loan payoff goal' else 'Personal goal' end as item_title,
++             gl.status,
+              (select count(*)::int from scrybe_goal_checkin k where k.goal_id = gl.id and k.on_time) as on_time,
+              (select count(*)::int from scrybe_goal_checkin k where k.goal_id = gl.id) as checkins,
+              ${share} as share
+@@ -250,8 +266,23 @@ export async function runInkraLink(settings = inkraLinkSettings()) {
+     await db.execute(sql`select enabled_at from scrybe_inkra_link where organization_id = ${settings.academyOrg}`)
+   );
+ 
++  // Only people who confirmed their email are sent. Otherwise anyone could sign up with a client's email
++  // and put results on that client's record in Inkra.
++  const verified = new Set(
++    rows<{ email: string }>(
++      await db.execute(sql`select lower(email) as email from profile where is_email_verified and email is not null`)
++    ).map((r) => r.email)
++  );
++  const isVerified = (email: unknown) =>
++    verified.has(
++      String(email ?? '')
++        .trim()
++        .toLowerCase()
++    );
++
+   for (const e of await collectEvents(settings.academyOrg, link.enabled_at)) {
+     if (e.event !== 'course.completed' && e.event !== 'course.enrolled') continue;
++    if (!isVerified(e.payload.email)) continue;
+     const payload = {
+       event: e.event,
+       eventKey: e.event_key,
+@@ -267,6 +298,7 @@ export async function runInkraLink(settings = inkraLinkSettings()) {
+       on conflict (event_key) do nothing`);
+   }
+   for (const o of await collectOutcomes(settings.academyOrg, link.enabled_at, settings.credit)) {
++    if (!isVerified(o.payload.email)) continue;
+     await db.execute(sql`
+       insert into scrybe_inkra_outbound (organization_id, event_key, payload)
+       values (${settings.academyOrg}, ${o.event_key}, ${JSON.stringify(o.payload)}::jsonb)
+@@ -319,7 +351,9 @@ export async function pullInkraInvites(settings = inkraLinkSettings()) {
+   }
+   const done: string[] = [];
+   for (const inv of invites) {
+-    const email = String(inv.email ?? '').trim().toLowerCase();
++    const email = String(inv.email ?? '')
++      .trim()
++      .toLowerCase();
+     if (!email) continue;
+     const [course] = rows<{ id: string; group_id: string; owner: string | null }>(
+       await db.execute(sql`
+-- 
+2.43.0
+

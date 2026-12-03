@@ -1,8 +1,8 @@
-From 8d7d041c3f0cd803f7e1c69ddc714bcf140a7006 Mon Sep 17 00:00:00 2001
+From da7e7cfd560fc5650dd86e4db2e4357ff1281adb Mon Sep 17 00:00:00 2001
 From: Scrybe Solutions <dev@scrybesolutions.com>
 Date: Sun, 8 Nov 2026 19:05:29 -0800
-Subject: [PATCH] Scrybe: Dispute Helper without uploads (self-check + letters
- only)
+Subject: [PATCH 06/19] Scrybe: Dispute Helper without uploads (self-check +
+ letters only)
 
 - Remove document upload, in-browser scanner, server re-check and saved documents
 - Remove OCR/PDF packages (tesseract.js, pdfjs-dist, pdf-lib, sharp, @napi-rs/canvas)
@@ -28,8 +28,7 @@ Claude-Session: https://claude.ai/code/session_01KvbYiLx83QyswKKtxCWAHs
  apps/dashboard/src/lib/features/scrybe/ocr.ts | 150 ------
  .../src/lib/features/scrybe/situations.ts     |  48 +-
  .../routes/(app)/lms/disputes/+page.svelte    |   3 +-
- pnpm-lock.yaml                                | 321 ++-----------
- 15 files changed, 271 insertions(+), 1258 deletions(-)
+ 14 files changed, 226 insertions(+), 982 deletions(-)
  create mode 100644 apps/api/src/routes/scrybe/disputes.ts
  delete mode 100644 apps/api/src/routes/scrybe/documents.ts
  delete mode 100644 apps/api/src/routes/scrybe/redact.ts
@@ -37,10 +36,10 @@ Claude-Session: https://claude.ai/code/session_01KvbYiLx83QyswKKtxCWAHs
  delete mode 100644 apps/dashboard/src/lib/features/scrybe/ocr.ts
 
 diff --git a/.gitignore b/.gitignore
-index 7426840..4de3da1 100644
+index 3145a3e6..d59d3a56 100644
 --- a/.gitignore
 +++ b/.gitignore
-@@ -80,6 +80,3 @@ output.css
+@@ -81,6 +81,3 @@ output.css
  /reports
  
  .dev.vars
@@ -48,10 +47,10 @@ index 7426840..4de3da1 100644
 -# Scrybe OCR assets (copied by apps/dashboard/scripts/scrybe-ocr-assets.mjs)
 -apps/dashboard/static/scrybe/ocr/
 diff --git a/apps/api/package.json b/apps/api/package.json
-index aec2fea..b1741d0 100644
+index 976bbb28..6e4aa7ce 100644
 --- a/apps/api/package.json
 +++ b/apps/api/package.json
-@@ -56,10 +56,8 @@
+@@ -57,10 +57,8 @@
      "@hono/standard-validator": "^0.1.5",
      "@hono/zod-validator": "^0.7.6",
      "@modelcontextprotocol/sdk": "^1.27.1",
@@ -62,7 +61,7 @@ index aec2fea..b1741d0 100644
      "ai": "^6.0.158",
      "axios": "^1.4.0",
      "css-tree": "^3.2.1",
-@@ -72,10 +70,6 @@
+@@ -73,10 +71,6 @@
      "katex": "^0.16.10",
      "marked": "^7.0.3",
      "nanoid": "^5.1.5",
@@ -75,7 +74,7 @@ index aec2fea..b1741d0 100644
      "zod": "^4.1.8",
 diff --git a/apps/api/src/routes/scrybe/disputes.ts b/apps/api/src/routes/scrybe/disputes.ts
 new file mode 100644
-index 0000000..fc389b6
+index 00000000..fc389b68
 --- /dev/null
 +++ b/apps/api/src/routes/scrybe/disputes.ts
 @@ -0,0 +1,116 @@
@@ -197,7 +196,7 @@ index 0000000..fc389b6
 +  );
 diff --git a/apps/api/src/routes/scrybe/documents.ts b/apps/api/src/routes/scrybe/documents.ts
 deleted file mode 100644
-index 2da130d..0000000
+index 2da130da..00000000
 --- a/apps/api/src/routes/scrybe/documents.ts
 +++ /dev/null
 @@ -1,238 +0,0 @@
@@ -440,7 +439,7 @@ index 2da130d..0000000
 -    }
 -  );
 diff --git a/apps/api/src/routes/scrybe/index.ts b/apps/api/src/routes/scrybe/index.ts
-index 1dfcd38..faef69f 100644
+index 1dfcd38d..faef69fb 100644
 --- a/apps/api/src/routes/scrybe/index.ts
 +++ b/apps/api/src/routes/scrybe/index.ts
 @@ -8,7 +8,7 @@
@@ -472,7 +471,7 @@ index 1dfcd38..faef69f 100644
      const orgId = c.req.header('cio-org-id')!;
 diff --git a/apps/api/src/routes/scrybe/redact.ts b/apps/api/src/routes/scrybe/redact.ts
 deleted file mode 100644
-index 896e45e..0000000
+index 896e45e0..00000000
 --- a/apps/api/src/routes/scrybe/redact.ts
 +++ /dev/null
 @@ -1,106 +0,0 @@
@@ -583,7 +582,7 @@ index 896e45e..0000000
 -  return Buffer.from(await pdf.save());
 -}
 diff --git a/apps/dashboard/package.json b/apps/dashboard/package.json
-index 5b15a3a..06a0489 100644
+index b60d6903..5dbac58c 100644
 --- a/apps/dashboard/package.json
 +++ b/apps/dashboard/package.json
 @@ -4,10 +4,10 @@
@@ -627,7 +626,7 @@ index 5b15a3a..06a0489 100644
      "utf-8-validate": "^6.0.5",
 diff --git a/apps/dashboard/scripts/scrybe-ocr-assets.mjs b/apps/dashboard/scripts/scrybe-ocr-assets.mjs
 deleted file mode 100644
-index cdd3701..0000000
+index cdd37010..00000000
 --- a/apps/dashboard/scripts/scrybe-ocr-assets.mjs
 +++ /dev/null
 @@ -1,26 +0,0 @@
@@ -658,7 +657,7 @@ index cdd3701..0000000
 -for (const [src] of files) copyFileSync(src, path.join(out, path.basename(src)));
 -console.log(`[scrybe] OCR assets copied to ${out}`);
 diff --git a/apps/dashboard/src/lib/features/scrybe/dispute-finder.svelte b/apps/dashboard/src/lib/features/scrybe/dispute-finder.svelte
-index 5515d04..dd304bf 100644
+index 5515d040..dd304bf1 100644
 --- a/apps/dashboard/src/lib/features/scrybe/dispute-finder.svelte
 +++ b/apps/dashboard/src/lib/features/scrybe/dispute-finder.svelte
 @@ -2,6 +2,7 @@
@@ -691,7 +690,7 @@ index 5515d04..dd304bf 100644
            {#if match.letter}
              <button
 diff --git a/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte b/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
-index 84e98f8..1fb19f3 100644
+index 84e98f8f..1fb19f3e 100644
 --- a/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
 +++ b/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
 @@ -2,14 +2,13 @@
@@ -1235,7 +1234,7 @@ index 84e98f8..1fb19f3 100644
        </Card.Content>
      </Card.Root>
 diff --git a/apps/dashboard/src/lib/features/scrybe/letters.ts b/apps/dashboard/src/lib/features/scrybe/letters.ts
-index 578641d..e90bc3a 100644
+index 578641d4..e90bc3a1 100644
 --- a/apps/dashboard/src/lib/features/scrybe/letters.ts
 +++ b/apps/dashboard/src/lib/features/scrybe/letters.ts
 @@ -80,13 +80,35 @@ export const emptyItem = (): LetterItem => ({
@@ -1353,7 +1352,7 @@ index 578641d..e90bc3a 100644
        `Date of birth: ${BLANK}    Social Security number: ${BLANK}`,
 diff --git a/apps/dashboard/src/lib/features/scrybe/ocr.ts b/apps/dashboard/src/lib/features/scrybe/ocr.ts
 deleted file mode 100644
-index 42c3ef2..0000000
+index 42c3ef21..00000000
 --- a/apps/dashboard/src/lib/features/scrybe/ocr.ts
 +++ /dev/null
 @@ -1,150 +0,0 @@
@@ -1508,7 +1507,7 @@ index 42c3ef2..0000000
 -  return new File([await pdf.save()], `${name} (covered).pdf`, { type: 'application/pdf' });
 -}
 diff --git a/apps/dashboard/src/lib/features/scrybe/situations.ts b/apps/dashboard/src/lib/features/scrybe/situations.ts
-index c0401fa..a1fe751 100644
+index c0401fa6..a1fe751a 100644
 --- a/apps/dashboard/src/lib/features/scrybe/situations.ts
 +++ b/apps/dashboard/src/lib/features/scrybe/situations.ts
 @@ -6,7 +6,7 @@
@@ -1664,7 +1663,7 @@ index c0401fa..a1fe751 100644
    'get-report': {
      id: 'get-report',
 diff --git a/apps/dashboard/src/routes/(app)/lms/disputes/+page.svelte b/apps/dashboard/src/routes/(app)/lms/disputes/+page.svelte
-index d918942..03b3c52 100644
+index d9189425..03b3c523 100644
 --- a/apps/dashboard/src/routes/(app)/lms/disputes/+page.svelte
 +++ b/apps/dashboard/src/routes/(app)/lms/disputes/+page.svelte
 @@ -10,8 +10,7 @@
@@ -1677,771 +1676,6 @@ index d918942..03b3c52 100644
        </p>
      </Page.HeaderContent>
    </Page.Header>
-diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
-index 03b1710..ccff10b 100644
---- a/pnpm-lock.yaml
-+++ b/pnpm-lock.yaml
-@@ -118,18 +118,12 @@ importers:
-       '@modelcontextprotocol/sdk':
-         specifier: ^1.27.1
-         version: 1.30.0(zod@4.2.1)
--      '@napi-rs/canvas':
--        specifier: 0.1.65
--        version: 0.1.65
-       '@scalar/hono-api-reference':
-         specifier: ^0.9.18
-         version: 0.9.30(hono@4.11.3)
-       '@sentry/node':
-         specifier: ^10.53.1
-         version: 10.53.1
--      '@tesseract.js-data/eng':
--        specifier: 1.0.0
--        version: 1.0.0
-       ai:
-         specifier: ^6.0.158
-         version: 6.0.158(zod@4.2.1)
-@@ -166,18 +160,6 @@ importers:
-       nanoid:
-         specifier: ^5.1.5
-         version: 5.1.6
--      pdf-lib:
--        specifier: 1.17.1
--        version: 1.17.1
--      pdfjs-dist:
--        specifier: 4.10.38
--        version: 4.10.38
--      sharp:
--        specifier: 0.34.5
--        version: 0.34.5
--      tesseract.js:
--        specifier: 5.1.1
--        version: 5.1.1(encoding@0.1.13)
-       tldts:
-         specifier: ^6.1.86
-         version: 6.1.86
-@@ -390,9 +372,6 @@ importers:
-       '@tailwindcss/postcss':
-         specifier: ^4.1.17
-         version: 4.1.18
--      '@tesseract.js-data/eng':
--        specifier: 1.0.0
--        version: 1.0.0
-       '@types/pluralize':
-         specifier: 0.0.30
-         version: 0.0.30
-@@ -480,12 +459,6 @@ importers:
-       papaparse:
-         specifier: ^5.4.1
-         version: 5.5.3
--      pdf-lib:
--        specifier: 1.17.1
--        version: 1.17.1
--      pdfjs-dist:
--        specifier: 4.10.38
--        version: 4.10.38
-       pluralize:
-         specifier: ^8.0.0
-         version: 8.0.0
-@@ -513,12 +486,6 @@ importers:
-       sveltekit-i18n:
-         specifier: ^2.4.2
-         version: 2.4.2(svelte@5.56.9(@typescript-eslint/types@8.50.1))
--      tesseract.js:
--        specifier: 5.1.1
--        version: 5.1.1(encoding@0.1.13)
--      tesseract.js-core:
--        specifier: 5.1.1
--        version: 5.1.1
-       tldts:
-         specifier: ^6.1.41
-         version: 6.1.86
-@@ -567,7 +534,7 @@ importers:
-         version: 6.0.3(rollup@4.54.0)
-       '@sveltejs/adapter-cloudflare':
-         specifier: ^7.2.8
--        version: 7.2.8(@sveltejs/kit@2.49.2(@opentelemetry/api@1.9.1)(@sveltejs/vite-plugin-svelte@4.0.4(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(wrangler@4.21.2(@cloudflare/workers-types@4.20260511.1))
-+        version: 7.2.8(@sveltejs/kit@2.49.2(@opentelemetry/api@1.9.1)(@sveltejs/vite-plugin-svelte@4.0.4(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(wrangler@4.21.2(@cloudflare/workers-types@4.20260511.1)(bufferutil@4.1.0)(utf-8-validate@6.0.6))
-       '@sveltejs/kit':
-         specifier: ^2.5.27
-         version: 2.49.2(@opentelemetry/api@1.9.1)(@sveltejs/vite-plugin-svelte@4.0.4(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1))
-@@ -5370,75 +5337,6 @@ packages:
-     cpu: [x64]
-     os: [win32]
- 
--  '@napi-rs/canvas-android-arm64@0.1.65':
--    resolution: {integrity: sha512-ZYwqFYEKcT5Zr8lbiaJNJj/poLaeK2TncolY914r+gD2TJNeP7ZqvE7A2SX/1C9MB4E3DQEwm3YhL3WEf0x3MQ==}
--    engines: {node: '>= 10'}
--    cpu: [arm64]
--    os: [android]
--
--  '@napi-rs/canvas-darwin-arm64@0.1.65':
--    resolution: {integrity: sha512-Pg1pfiJEyDIsX+V0QaJPRWvXbw5zmWAk3bivFCvt/5pwZb37/sT6E/RqPHT9NnqpDyKW6SriwY9ypjljysUA1Q==}
--    engines: {node: '>= 10'}
--    cpu: [arm64]
--    os: [darwin]
--
--  '@napi-rs/canvas-darwin-x64@0.1.65':
--    resolution: {integrity: sha512-3Tr+/HjdJN7Z/VKIcsxV2DvDIibZCExgfYTgljCkUSFuoI7iNkOE6Dc1Q6j212EB9PeO8KmfrViBqHYT6IwWkA==}
--    engines: {node: '>= 10'}
--    cpu: [x64]
--    os: [darwin]
--
--  '@napi-rs/canvas-linux-arm-gnueabihf@0.1.65':
--    resolution: {integrity: sha512-3KP+dYObH7CVkZMZWwk1WX9jRjL+EKdQtD43H8MOI+illf+dwqLlecdQ4d9bQRIxELKJ8dyPWY4fOp/Ngufrdg==}
--    engines: {node: '>= 10'}
--    cpu: [arm]
--    os: [linux]
--
--  '@napi-rs/canvas-linux-arm64-gnu@0.1.65':
--    resolution: {integrity: sha512-Ka3StKz7Dq7kjTF3nNJCq43UN/VlANS7qGE3dWkn1d+tQNsCRy/wRmyt1TUFzIjRqcTFMQNRbgYq84+53UBA0A==}
--    engines: {node: '>= 10'}
--    cpu: [arm64]
--    os: [linux]
--    libc: [glibc]
--
--  '@napi-rs/canvas-linux-arm64-musl@0.1.65':
--    resolution: {integrity: sha512-O4xMASm2JrmqYoiDyxVWi+z5C14H+oVEag2rZ5iIA67dhWqYZB+iO7wCFpBYRj31JPBR29FOsu6X9zL+DwBFdw==}
--    engines: {node: '>= 10'}
--    cpu: [arm64]
--    os: [linux]
--    libc: [musl]
--
--  '@napi-rs/canvas-linux-riscv64-gnu@0.1.65':
--    resolution: {integrity: sha512-dblWDaA59ZU8bPbkfM+riSke7sFbNZ70LEevUdI5rgiFEUzYUQlU34gSBzemTACj5rCWt1BYeu0GfkLSjNMBSw==}
--    engines: {node: '>= 10'}
--    cpu: [riscv64]
--    os: [linux]
--    libc: [glibc]
--
--  '@napi-rs/canvas-linux-x64-gnu@0.1.65':
--    resolution: {integrity: sha512-wsp+atutw13OJXGU3DDkdngtBDoEg01IuK5xMe0L6VFPV8maGkh17CXze078OD5QJOc6kFyw3DDscMLOPF8+oA==}
--    engines: {node: '>= 10'}
--    cpu: [x64]
--    os: [linux]
--    libc: [glibc]
--
--  '@napi-rs/canvas-linux-x64-musl@0.1.65':
--    resolution: {integrity: sha512-odX+nN+IozWzhdj31INcHz3Iy9+EckNw+VqsZcaUxZOTu7/3FmktRNI6aC1qe5minZNv1m05YOS1FVf7fvmjlA==}
--    engines: {node: '>= 10'}
--    cpu: [x64]
--    os: [linux]
--    libc: [musl]
--
--  '@napi-rs/canvas-win32-x64-msvc@0.1.65':
--    resolution: {integrity: sha512-RZQX3luWnlNWgdMnLMQ1hyfQraeAn9lnxWWVCHuUM4tAWEV8UDdeb7cMwmJW7eyt8kAosmjeHt3cylQMHOxGFg==}
--    engines: {node: '>= 10'}
--    cpu: [x64]
--    os: [win32]
--
--  '@napi-rs/canvas@0.1.65':
--    resolution: {integrity: sha512-YcFhXQcp+b2d38zFOJNbpyPHnIL7KAEkhJQ+UeeKI5IpE9B8Cpf/M6RiHPQXSsSqnYbrfFylnW49dyh2oeSblQ==}
--    engines: {node: '>= 10'}
--
-   '@napi-rs/wasm-runtime@1.1.6':
-     resolution: {integrity: sha512-ZLv/JdUfkvOy9eCnnBaGfiO+XimbjebAeO+MRQqD/B+FR1tnRN0tpKSJHRbE8sFfS6aqsXZ67TQjfwfsxULVbg==}
-     peerDependencies:
-@@ -5938,12 +5836,6 @@ packages:
-     resolution: {integrity: sha512-dfUnCxiN9H4ap84DvD2ubjw+3vUNpstxa0TneY/Paat8a3R4uQZDLSvWjmznAY/DoahqTHl9V46HF/Zs3F29pg==}
-     engines: {node: '>= 10.0.0'}
- 
--  '@pdf-lib/standard-fonts@1.0.0':
--    resolution: {integrity: sha512-hU30BK9IUN/su0Mn9VdlVKsWBS6GyhVfqjwl1FjZN4TxP6cCw0jP2w7V3Hf5uX7M0AZJ16vey9yE0ny7Sa59ZA==}
--
--  '@pdf-lib/upng@1.0.1':
--    resolution: {integrity: sha512-dQK2FUMQtowVP00mtIksrlZhdFXQZPC+taih1q4CvPZ5vqdxR/LKBaFg0oAfzd1GlHZXXSPdQfzQnt+ViGvEIQ==}
--
-   '@pierre/diffs@1.4.1':
-     resolution: {integrity: sha512-rzvY9FeeYdGtVcErjNsW6tnrjpMb0DvGtgCFNuMoYT8wufE+gO1ZXAzKAc2VPRBS3Rl5HELEQ38WDlis4qZHkQ==}
-     peerDependencies:
-@@ -8214,9 +8106,6 @@ packages:
-     resolution: {integrity: sha512-CJrWtr6L9TVzEImm9S7dQINx+xJcYP/aDkIi6gnaWtIgbZs1pnzsE0yJc2noqXZ+yAOqLx3TBGpBEs9tS0P9/A==}
-     engines: {node: '>=12'}
- 
--  '@tesseract.js-data/eng@1.0.0':
--    resolution: {integrity: sha512-mbTumm6KQPUHyzTPQaF3ObXYnx0SqqfV2nabqFVQBwD6Kl7PhGSLSzOlfFTWy0P3BjghaSKA2W9GB19Jk+ZcTg==}
--
-   '@testing-library/dom@10.4.0':
-     resolution: {integrity: sha512-pemlzrSESWbdAloYml3bAJMEfNh1Z7EduzqPKprCH5S341frlpYnUEW0H72dLxa6IsYr+mPno20GiSm+h9dEdQ==}
-     engines: {node: '>=18'}
-@@ -9667,9 +9556,6 @@ packages:
-       typesense:
-         optional: true
- 
--  bmp-js@0.1.0:
--    resolution: {integrity: sha512-vHdS19CnY3hwiNdkaqk93DvjVLfbEcI8mys4UjuWrlX1haDmroo8o4xCzh4wD6DGV6HxRCyauwhHRqMTfERtjw==}
--
-   body-parser@1.20.4:
-     resolution: {integrity: sha512-ZTgYYLMOXY9qKU/57FAo8F+HA2dGX7bqGc71txDRC1rS4frdFI5R7NhluHxH6M0YItAP0sHB4uqAOcYKxO6uGA==}
-     engines: {node: '>= 0.8', npm: 1.2.8000 || >= 1.4.16}
-@@ -12010,9 +11896,6 @@ packages:
-     resolution: {integrity: sha512-+XSoyS05OdBbhFuELhgTCpFNHkpBOJqtsZfUFFpe5QTw+9Sjbh8zitxhQkYAo6wV7e1Vb8cAPvpCk9jGam/82g==}
-     engines: {node: '>= 0.4'}
- 
--  is-electron@2.2.2:
--    resolution: {integrity: sha512-FO/Rhvz5tuw4MCWkpMzHFKWD2LsfHzIb7i6MdPYZ/KW7AlxawyLkqdy+jPZP1WubqEADE3O4FUENlJHDfQASRg==}
--
-   is-extendable@0.1.1:
-     resolution: {integrity: sha512-5BMULNob1vgFX6EjQw5izWDxrecWK9AM72rugNr0TFldMOi0fj6Jk+zeKIt0xGj4cEfQIJth4w3OKWOJ4f+AFw==}
-     engines: {node: '>=0.10.0'}
-@@ -12142,9 +12025,6 @@ packages:
-   is-unsafe@2.0.2:
-     resolution: {integrity: sha512-HgbIHPBH0KHHCcjLfGsCvhtPTVxjaAZlXjwdz7/GQC40SjSe4sfQsar8J5VFo8JOSbarkpV0OLG95bbaNd9aAQ==}
- 
--  is-url@1.2.4:
--    resolution: {integrity: sha512-ITvGim8FhRiYe4IQ5uHSkj7pVaPDrCTkNd3yq3cV7iZAcJdHTUMPMEHcqSOy9xZ9qFenQCvi+2wjH9a1nXqHww==}
--
-   is-valid-domain@0.1.6:
-     resolution: {integrity: sha512-ZKtq737eFkZr71At8NxOFcP9O1K89gW3DkdrGMpp1upr/ueWjj+Weh4l9AI4rN0Gt8W2M1w7jrG2b/Yv83Ljpg==}
- 
-@@ -13489,10 +13369,6 @@ packages:
-   openapi-types@12.1.3:
-     resolution: {integrity: sha512-N4YtSYJqghVu4iek2ZUvcN/0aqH1kRDuNqzcycDxhOUpg7GdvLa2F3DgS6yBNhInhv2r/6I0Flkn7CqL8+nIcw==}
- 
--  opencollective-postinstall@2.0.3:
--    resolution: {integrity: sha512-8AV/sCtuzUeTo8gQK5qDZzARrulB3egtLzFgteqB2tcT4Mw7B8Kt7JcDHmltjz6FOAHsvTevk70gZEbhM4ZS9Q==}
--    hasBin: true
--
-   option@0.2.4:
-     resolution: {integrity: sha512-pkEqbDyl8ou5cpq+VsnQbe/WlEy5qS7xPzMS1U55OCG9KPvwFD46zDbxQIj3egJSFc3D+XhYOPUzz49zQAVy7A==}
- 
-@@ -13717,17 +13593,10 @@ packages:
-     resolution: {integrity: sha512-//nshmD55c46FuFw26xV/xFAaB5HF9Xdap7HJBBnrKdAd6/GxDBaNA1870O79+9ueg61cZLSVc+OaFlfmObYVQ==}
-     engines: {node: '>= 14.16'}
- 
--  pdf-lib@1.17.1:
--    resolution: {integrity: sha512-V/mpyJAoTsN4cnP31vc0wfNA1+p20evqqnap0KLoRUN0Yk/p3wN52DOEsL4oBFcLdb76hlpKPtzJIgo67j/XLw==}
--
-   pdf-parse@1.1.4:
-     resolution: {integrity: sha512-XRIRcLgk6ZnUbsHsYXExMw+krrPE81hJ6FQPLdBNhhBefqIQKXu/WeTgNBGSwPrfU0v+UCEwn7AoAUOsVKHFvQ==}
-     engines: {node: '>=6.8.1'}
- 
--  pdfjs-dist@4.10.38:
--    resolution: {integrity: sha512-/Y3fcFrXEAsMjJXeL9J8+ZG9U01LbuWaYypvDW2ycW1jL269L3js3DVBjDJ0Up9Np1uqDXsDrRihHANhZOlwdQ==}
--    engines: {node: '>=20'}
--
-   perfect-debounce@2.1.0:
-     resolution: {integrity: sha512-LjgdTytVFXeUgtHZr9WYViYSM/g8MkcTPYDlPa3cDqMirHjKiSZPYd6DoL7pK8AJQr+uWkQvCjHNdiMqsrJs+g==}
- 
-@@ -15340,12 +15209,6 @@ packages:
-     resolution: {integrity: sha512-9FcyK4PA6+WbzlTM9WhQm6vB5W7cP7dUiPsv1g7YDwEQnQ1CGpK3MGlKk/ITVWMk05kHZuBhmVhiv8LZoy/PFQ==}
-     engines: {node: '>=18'}
- 
--  tesseract.js-core@5.1.1:
--    resolution: {integrity: sha512-KX3bYSU5iGcO1XJa+QGPbi+Zjo2qq6eBhNjSGR5E5q0JtzkoipJKOUQD7ph8kFyteCEfEQ0maWLu8MCXtvX5uQ==}
--
--  tesseract.js@5.1.1:
--    resolution: {integrity: sha512-lzVl/Ar3P3zhpUT31NjqeCo1f+D5+YfpZ5J62eo2S14QNVOmHBTtbchHm/YAbOOOzCegFnKf4B3Qih9LuldcYQ==}
--
-   test-exclude@6.0.0:
-     resolution: {integrity: sha512-cAGWPIyOHU6zlmg88jwm7VRyXnMN7iV68OGAbYDk/Mh/xC/pzVPlQtY6ngoIH/5/tciuhGfvESU8GrHrcxD56w==}
-     engines: {node: '>=8'}
-@@ -15443,9 +15306,6 @@ packages:
-   tldts-core@6.1.86:
-     resolution: {integrity: sha512-Je6p7pkk+KMzMv2XXKmAE3McmolOQFdxkKw0R8EYNr7sELW46JqnNeTX8ybPiQgvg1ymCoF8LXs5fzFaZvJPTA==}
- 
--  tldts-core@7.0.27:
--    resolution: {integrity: sha512-YQ7uPjgWUibIK6DW5lrKujGwUKhLevU4hcGbP5O6TcIUb+oTjJYJVWPS4nZsIHrEEEG6myk/oqAJUEQmpZrHsg==}
--
-   tldts-core@7.4.19:
-     resolution: {integrity: sha512-goNXV6Ho9TIOfpJZanTd6CKG5DyYgYAL+k+22T0SLh8l6+KHIfBUPFuePuSZv05UttIaaLmI9tb7TmGIdK5AkQ==}
- 
-@@ -15453,10 +15313,6 @@ packages:
-     resolution: {integrity: sha512-WMi/OQ2axVTf/ykqCQgXiIct+mSQDFdH2fkwhPwgEwvJ1kSzZRiinb0zF2Xb8u4+OqPChmyI6MEu4EezNJz+FQ==}
-     hasBin: true
- 
--  tldts@7.0.27:
--    resolution: {integrity: sha512-I4FZcVFcqCRuT0ph6dCDpPuO4Xgzvh+spkcTr1gK7peIvxWauoloVO0vuy1FQnijT63ss6AsHB6+OIM4aXHbPg==}
--    hasBin: true
--
-   tldts@7.4.19:
-     resolution: {integrity: sha512-48dH6aSpQnpbzDUc4vIQZ1VjB8tkK+e8c1yx05/SZK+rkssgjEOlxDd/yU8/a4vGYQ9vRgJr9dwMq9TJ0b3X2Q==}
-     hasBin: true
-@@ -16379,9 +16235,6 @@ packages:
-     engines: {node: '>=12.0.0'}
-     hasBin: true
- 
--  wasm-feature-detect@1.9.0:
--    resolution: {integrity: sha512-zonE+xlIIYtxPy++L24ow0hAD8CICb4+FgPyROd3buyXIqsJvUEDkBgfCCoXOd1Hu3DUr0GOfnPIdcGV+YpNaA==}
--
-   weakmap-polyfill@2.0.4:
-     resolution: {integrity: sha512-ZzxBf288iALJseijWelmECm/1x7ZwQn3sMYIkDr2VvZp7r6SEKuT8D0O9Wiq6L9Nl5mazrOMcmiZE/2NCenaxw==}
-     engines: {node: '>=8.10.0'}
-@@ -16704,9 +16557,6 @@ packages:
-   zimmerframe@1.1.4:
-     resolution: {integrity: sha512-B58NGBEoc8Y9MWWCQGl/gq9xBCe4IiKM0a2x7GZdQKOW5Exr8S1W24J6OgM1njK8xCRGvAJIL/MxXHf6SkmQKQ==}
- 
--  zlibjs@0.3.1:
--    resolution: {integrity: sha512-+J9RrgTKOmlxFSDHo0pI1xM6BLVUv+o0ZT9ANtCxGkjIVCCUdx9alUF8Gm+dGLKbkkkidWIHFDZHDMpfITt4+w==}
--
-   zod-openapi@5.4.5:
-     resolution: {integrity: sha512-DVLBNsnggh8k/Yq7qp+NeQCH6JuLIyGzUQWA1wN5+7DpQJSwC7WYR/2lE6uQDmGcS/X6l4tUyYFpeG4nk3nOpA==}
-     engines: {node: '>=20'}
-@@ -18702,6 +18552,11 @@ snapshots:
-     optionalDependencies:
-       '@opentelemetry/api': 1.9.1
- 
-+  '@better-auth/drizzle-adapter@1.7.13(@better-auth/core@1.7.13(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.1)(better-call@1.4.4(zod@4.2.1))(jose@6.2.13)(kysely@0.29.7)(nanostores@1.5.5))(@better-auth/utils@0.5.1)':
-+    dependencies:
-+      '@better-auth/core': 1.7.13(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.1)(better-call@1.4.4(zod@4.2.1))(jose@6.2.13)(kysely@0.29.7)(nanostores@1.5.5)
-+      '@better-auth/utils': 0.5.1
-+
-   '@better-auth/drizzle-adapter@1.7.13(@better-auth/core@1.7.13(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.1)(better-call@1.4.4(zod@4.2.1))(jose@6.2.13)(kysely@0.29.7)(nanostores@1.5.5))(@better-auth/utils@0.5.1)(drizzle-orm@0.44.7(@cloudflare/workers-types@4.20260511.1)(@opentelemetry/api@1.9.1)(@types/pg@8.16.0)(kysely@0.29.7)(pg@8.18.0)(postgres@3.4.7))':
-     dependencies:
-       '@better-auth/core': 1.7.13(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.1)(better-call@1.4.4(zod@4.2.1))(jose@6.2.13)(kysely@0.29.7)(nanostores@1.5.5)
-@@ -19636,7 +19491,7 @@ snapshots:
-   '@eslint/config-array@0.21.1':
-     dependencies:
-       '@eslint/object-schema': 2.1.7
--      debug: 4.4.3(supports-color@10.2.2)
-+      debug: 4.4.3
-       minimatch: 3.1.2
-     transitivePeerDependencies:
-       - supports-color
-@@ -19666,7 +19521,7 @@ snapshots:
-   '@eslint/eslintrc@3.3.3':
-     dependencies:
-       ajv: 6.12.6
--      debug: 4.4.3(supports-color@10.2.2)
-+      debug: 4.4.3
-       espree: 10.4.0
-       globals: 14.0.0
-       ignore: 5.3.2
-@@ -20469,49 +20324,6 @@ snapshots:
-   '@msgpackr-extract/msgpackr-extract-win32-x64@3.0.3':
-     optional: true
- 
--  '@napi-rs/canvas-android-arm64@0.1.65':
--    optional: true
--
--  '@napi-rs/canvas-darwin-arm64@0.1.65':
--    optional: true
--
--  '@napi-rs/canvas-darwin-x64@0.1.65':
--    optional: true
--
--  '@napi-rs/canvas-linux-arm-gnueabihf@0.1.65':
--    optional: true
--
--  '@napi-rs/canvas-linux-arm64-gnu@0.1.65':
--    optional: true
--
--  '@napi-rs/canvas-linux-arm64-musl@0.1.65':
--    optional: true
--
--  '@napi-rs/canvas-linux-riscv64-gnu@0.1.65':
--    optional: true
--
--  '@napi-rs/canvas-linux-x64-gnu@0.1.65':
--    optional: true
--
--  '@napi-rs/canvas-linux-x64-musl@0.1.65':
--    optional: true
--
--  '@napi-rs/canvas-win32-x64-msvc@0.1.65':
--    optional: true
--
--  '@napi-rs/canvas@0.1.65':
--    optionalDependencies:
--      '@napi-rs/canvas-android-arm64': 0.1.65
--      '@napi-rs/canvas-darwin-arm64': 0.1.65
--      '@napi-rs/canvas-darwin-x64': 0.1.65
--      '@napi-rs/canvas-linux-arm-gnueabihf': 0.1.65
--      '@napi-rs/canvas-linux-arm64-gnu': 0.1.65
--      '@napi-rs/canvas-linux-arm64-musl': 0.1.65
--      '@napi-rs/canvas-linux-riscv64-gnu': 0.1.65
--      '@napi-rs/canvas-linux-x64-gnu': 0.1.65
--      '@napi-rs/canvas-linux-x64-musl': 0.1.65
--      '@napi-rs/canvas-win32-x64-msvc': 0.1.65
--
-   '@napi-rs/wasm-runtime@1.1.6(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.1)':
-     dependencies:
-       '@emnapi/core': 1.11.1
-@@ -20965,14 +20777,6 @@ snapshots:
-       '@parcel/watcher-win32-ia32': 2.5.1
-       '@parcel/watcher-win32-x64': 2.5.1
- 
--  '@pdf-lib/standard-fonts@1.0.0':
--    dependencies:
--      pako: 1.0.11
--
--  '@pdf-lib/upng@1.0.1':
--    dependencies:
--      pako: 1.0.11
--
-   '@pierre/diffs@1.4.1(@shikijs/themes@4.4.3)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
-     dependencies:
-       '@pierre/theme': 2.0.0
-@@ -22806,6 +22610,13 @@ snapshots:
-       '@sveltejs/kit': 2.49.2(@opentelemetry/api@1.9.1)(@sveltejs/vite-plugin-svelte@6.2.1(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@8.1.4(@types/node@24.10.4)(esbuild@0.28.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)))(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@8.1.4(@types/node@24.10.4)(esbuild@0.28.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))
-       import-meta-resolve: 4.2.0
- 
-+  '@sveltejs/adapter-cloudflare@7.2.8(@sveltejs/kit@2.49.2(@opentelemetry/api@1.9.1)(@sveltejs/vite-plugin-svelte@4.0.4(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(wrangler@4.21.2(@cloudflare/workers-types@4.20260511.1)(bufferutil@4.1.0)(utf-8-validate@6.0.6))':
-+    dependencies:
-+      '@cloudflare/workers-types': 4.20260511.1
-+      '@sveltejs/kit': 2.49.2(@opentelemetry/api@1.9.1)(@sveltejs/vite-plugin-svelte@4.0.4(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1))
-+      worktop: 0.8.0-next.18
-+      wrangler: 4.21.2(@cloudflare/workers-types@4.20260511.1)(bufferutil@4.1.0)(utf-8-validate@6.0.6)
-+
-   '@sveltejs/adapter-cloudflare@7.2.8(@sveltejs/kit@2.49.2(@opentelemetry/api@1.9.1)(@sveltejs/vite-plugin-svelte@4.0.4(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(wrangler@4.21.2(@cloudflare/workers-types@4.20260511.1))':
-     dependencies:
-       '@cloudflare/workers-types': 4.20260511.1
-@@ -23534,7 +23345,7 @@ snapshots:
-       '@tanstack/router-core': 1.143.4
-       '@tanstack/router-utils': 1.141.0
-       '@tanstack/virtual-file-routes': 1.141.0
--      prettier: 3.6.2
-+      prettier: 3.8.2
-       recast: 0.23.11
-       source-map: 0.7.6
-       tsx: 4.21.0
-@@ -23755,8 +23566,6 @@ snapshots:
-   '@tanstack/virtual-file-routes@1.141.0':
-     optional: true
- 
--  '@tesseract.js-data/eng@1.0.0': {}
--
-   '@testing-library/dom@10.4.0':
-     dependencies:
-       '@babel/code-frame': 7.27.1
-@@ -24399,7 +24208,7 @@ snapshots:
-       '@typescript-eslint/type-utils': 7.0.1(eslint@9.39.2(jiti@2.7.0))(typescript@5.9.3)
-       '@typescript-eslint/utils': 7.0.1(eslint@9.39.2(jiti@2.7.0))(typescript@5.9.3)
-       '@typescript-eslint/visitor-keys': 7.0.1
--      debug: 4.4.3(supports-color@10.2.2)
-+      debug: 4.4.3
-       eslint: 9.39.2(jiti@2.7.0)
-       graphemer: 1.4.0
-       ignore: 5.3.2
-@@ -24433,7 +24242,7 @@ snapshots:
-       '@typescript-eslint/types': 7.0.1
-       '@typescript-eslint/typescript-estree': 7.0.1(typescript@5.9.3)
-       '@typescript-eslint/visitor-keys': 7.0.1
--      debug: 4.4.3(supports-color@10.2.2)
-+      debug: 4.4.3
-       eslint: 9.39.2(jiti@2.7.0)
-     optionalDependencies:
-       typescript: 5.9.3
-@@ -24479,7 +24288,7 @@ snapshots:
-     dependencies:
-       '@typescript-eslint/typescript-estree': 7.0.1(typescript@5.9.3)
-       '@typescript-eslint/utils': 7.0.1(eslint@9.39.2(jiti@2.7.0))(typescript@5.9.3)
--      debug: 4.4.3(supports-color@10.2.2)
-+      debug: 4.4.3
-       eslint: 9.39.2(jiti@2.7.0)
-       ts-api-utils: 1.4.3(typescript@5.9.3)
-     optionalDependencies:
-@@ -24507,7 +24316,7 @@ snapshots:
-     dependencies:
-       '@typescript-eslint/types': 7.0.1
-       '@typescript-eslint/visitor-keys': 7.0.1
--      debug: 4.4.3(supports-color@10.2.2)
-+      debug: 4.4.3
-       globby: 11.1.0
-       is-glob: 4.0.3
-       minimatch: 9.0.3
-@@ -24687,7 +24496,7 @@ snapshots:
-     dependencies:
-       '@ampproject/remapping': 2.3.0
-       '@bcoe/v8-coverage': 0.2.3
--      debug: 4.4.3(supports-color@10.2.2)
-+      debug: 4.4.3
-       istanbul-lib-coverage: 3.2.2
-       istanbul-lib-report: 3.0.1
-       istanbul-lib-source-maps: 5.0.6
-@@ -25463,7 +25272,7 @@ snapshots:
-   better-auth@1.7.13(@opentelemetry/api@1.9.1)(@sveltejs/kit@2.49.2(@opentelemetry/api@1.9.1)(@sveltejs/vite-plugin-svelte@4.0.4(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(@tanstack/react-start@1.143.4(crossws@0.4.1(srvx@0.9.8))(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(drizzle-kit@0.31.8)(pg@8.18.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(solid-js@1.9.10)(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vitest@1.6.1(@types/node@24.10.4)(jsdom@29.0.1(@noble/hashes@2.4.0))(lightningcss@1.32.0)(sass@1.97.1))(vue@3.5.26(typescript@5.9.3)):
-     dependencies:
-       '@better-auth/core': 1.7.13(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.1)(better-call@1.4.4(zod@4.2.1))(jose@6.2.13)(kysely@0.29.7)(nanostores@1.5.5)
--      '@better-auth/drizzle-adapter': 1.7.13(@better-auth/core@1.7.13(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.1)(better-call@1.4.4(zod@4.2.1))(jose@6.2.13)(kysely@0.29.7)(nanostores@1.5.5))(@better-auth/utils@0.5.1)(drizzle-orm@0.44.7(@cloudflare/workers-types@4.20260511.1)(@opentelemetry/api@1.9.1)(@types/pg@8.16.0)(kysely@0.29.7)(pg@8.18.0)(postgres@3.4.7))
-+      '@better-auth/drizzle-adapter': 1.7.13(@better-auth/core@1.7.13(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.1)(better-call@1.4.4(zod@4.2.1))(jose@6.2.13)(kysely@0.29.7)(nanostores@1.5.5))(@better-auth/utils@0.5.1)
-       '@better-auth/kysely-adapter': 1.7.13(@better-auth/core@1.7.13(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.1)(better-call@1.4.4(zod@4.2.1))(jose@6.2.13)(kysely@0.29.7)(nanostores@1.5.5))(@better-auth/utils@0.5.1)(kysely@0.29.7)
-       '@better-auth/memory-adapter': 1.7.13(@better-auth/core@1.7.13(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.1)(better-call@1.4.4(zod@4.2.1))(jose@6.2.13)(kysely@0.29.7)(nanostores@1.5.5))(@better-auth/utils@0.5.1)
-       '@better-auth/mongo-adapter': 1.7.13(@better-auth/core@1.7.13(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.1)(better-call@1.4.4(zod@4.2.1))(jose@6.2.13)(kysely@0.29.7)(nanostores@1.5.5))(@better-auth/utils@0.5.1)
-@@ -25740,8 +25549,6 @@ snapshots:
-       - ws
-       - yaml
- 
--  bmp-js@0.1.0: {}
--
-   body-parser@1.20.4:
-     dependencies:
-       bytes: 3.1.2
-@@ -25763,7 +25570,7 @@ snapshots:
-     dependencies:
-       bytes: 3.1.2
-       content-type: 1.0.5
--      debug: 4.4.3(supports-color@10.2.2)
-+      debug: 4.4.3
-       http-errors: 2.0.1
-       iconv-lite: 0.7.2
-       on-finished: 2.4.1
-@@ -26640,6 +26447,10 @@ snapshots:
-     dependencies:
-       ms: 2.0.0
- 
-+  debug@4.4.3:
-+    dependencies:
-+      ms: 2.1.3
-+
-   debug@4.4.3(supports-color@10.2.2):
-     dependencies:
-       ms: 2.1.3
-@@ -27448,7 +27259,7 @@ snapshots:
-       ajv: 6.12.6
-       chalk: 4.1.2
-       cross-spawn: 7.0.6
--      debug: 4.4.3(supports-color@10.2.2)
-+      debug: 4.4.3
-       escape-string-regexp: 4.0.0
-       eslint-scope: 8.4.0
-       eslint-visitor-keys: 4.2.1
-@@ -27613,7 +27424,7 @@ snapshots:
-       content-type: 1.0.5
-       cookie: 0.7.2
-       cookie-signature: 1.2.2
--      debug: 4.4.3(supports-color@10.2.2)
-+      debug: 4.4.3
-       depd: 2.0.0
-       encodeurl: 2.0.0
-       escape-html: 1.0.3
-@@ -27754,7 +27565,7 @@ snapshots:
- 
-   finalhandler@2.1.1:
-     dependencies:
--      debug: 4.4.3(supports-color@10.2.2)
-+      debug: 4.4.3
-       encodeurl: 2.0.0
-       escape-html: 1.0.3
-       on-finished: 2.4.1
-@@ -28387,7 +28198,8 @@ snapshots:
-     dependencies:
-       safer-buffer: 2.1.2
- 
--  idb-keyval@6.3.0: {}
-+  idb-keyval@6.3.0:
-+    optional: true
- 
-   ignore@4.0.6: {}
- 
-@@ -28473,7 +28285,7 @@ snapshots:
-     dependencies:
-       '@ioredis/commands': 1.5.1
-       cluster-key-slot: 1.1.2
--      debug: 4.4.3(supports-color@10.2.2)
-+      debug: 4.4.3
-       denque: 2.1.0
-       lodash.defaults: 4.2.0
-       lodash.isarguments: 3.1.0
-@@ -28559,8 +28371,6 @@ snapshots:
-     dependencies:
-       call-bound: 1.0.4
- 
--  is-electron@2.2.2: {}
--
-   is-extendable@0.1.1: {}
- 
-   is-extglob@2.1.1: {}
-@@ -28664,8 +28474,6 @@ snapshots:
- 
-   is-unsafe@2.0.2: {}
- 
--  is-url@1.2.4: {}
--
-   is-valid-domain@0.1.6:
-     dependencies:
-       punycode: 2.3.1
-@@ -28713,7 +28521,7 @@ snapshots:
-   istanbul-lib-source-maps@5.0.6:
-     dependencies:
-       '@jridgewell/trace-mapping': 0.3.31
--      debug: 4.4.3(supports-color@10.2.2)
-+      debug: 4.4.3
-       istanbul-lib-coverage: 3.2.2
-     transitivePeerDependencies:
-       - supports-color
-@@ -28817,7 +28625,7 @@ snapshots:
-       saxes: 6.0.0
-       symbol-tree: 3.2.4
-       tough-cookie: 6.0.1
--      undici: 7.24.8
-+      undici: 7.29.1
-       w3c-xmlserializer: 5.0.0
-       webidl-conversions: 8.0.1
-       whatwg-mimetype: 5.0.0
-@@ -30282,8 +30090,6 @@ snapshots:
- 
-   openapi-types@12.1.3: {}
- 
--  opencollective-postinstall@2.0.3: {}
--
-   option@0.2.4: {}
- 
-   optionator@0.9.4:
-@@ -30539,21 +30345,10 @@ snapshots:
- 
-   pathval@2.0.1: {}
- 
--  pdf-lib@1.17.1:
--    dependencies:
--      '@pdf-lib/standard-fonts': 1.0.0
--      '@pdf-lib/upng': 1.0.1
--      pako: 1.0.11
--      tslib: 1.14.1
--
-   pdf-parse@1.1.4:
-     dependencies:
-       node-ensure: 0.0.0
- 
--  pdfjs-dist@4.10.38:
--    optionalDependencies:
--      '@napi-rs/canvas': 0.1.65
--
-   perfect-debounce@2.1.0: {}
- 
-   performance-now@2.1.0:
-@@ -31141,7 +30936,8 @@ snapshots:
- 
-   regenerate@1.4.2: {}
- 
--  regenerator-runtime@0.13.11: {}
-+  regenerator-runtime@0.13.11:
-+    optional: true
- 
-   regex-recursion@5.1.1:
-     dependencies:
-@@ -31294,7 +31090,7 @@ snapshots:
- 
-   require-in-the-middle@8.0.1:
-     dependencies:
--      debug: 4.4.3(supports-color@10.2.2)
-+      debug: 4.4.3
-       module-details-from-path: 1.0.4
-     transitivePeerDependencies:
-       - supports-color
-@@ -31430,7 +31226,7 @@ snapshots:
- 
-   router@2.2.0:
-     dependencies:
--      debug: 4.4.3(supports-color@10.2.2)
-+      debug: 4.4.3
-       depd: 2.0.0
-       is-promise: 4.0.0
-       parseurl: 1.3.3
-@@ -31637,7 +31433,7 @@ snapshots:
- 
-   send@1.2.1:
-     dependencies:
--      debug: 4.4.3(supports-color@10.2.2)
-+      debug: 4.4.3
-       encodeurl: 2.0.0
-       escape-html: 1.0.3
-       etag: 1.8.1
-@@ -32491,23 +32287,6 @@ snapshots:
-       minizlib: 3.1.0
-       yallist: 5.0.0
- 
--  tesseract.js-core@5.1.1: {}
--
--  tesseract.js@5.1.1(encoding@0.1.13):
--    dependencies:
--      bmp-js: 0.1.0
--      idb-keyval: 6.3.0
--      is-electron: 2.2.2
--      is-url: 1.2.4
--      node-fetch: 2.7.0(encoding@0.1.13)
--      opencollective-postinstall: 2.0.3
--      regenerator-runtime: 0.13.11
--      tesseract.js-core: 5.1.1
--      wasm-feature-detect: 1.9.0
--      zlibjs: 0.3.1
--    transitivePeerDependencies:
--      - encoding
--
-   test-exclude@6.0.0:
-     dependencies:
-       '@istanbuljs/schema': 0.1.3
-@@ -32592,18 +32371,12 @@ snapshots:
- 
-   tldts-core@6.1.86: {}
- 
--  tldts-core@7.0.27: {}
--
-   tldts-core@7.4.19: {}
- 
-   tldts@6.1.86:
-     dependencies:
-       tldts-core: 6.1.86
- 
--  tldts@7.0.27:
--    dependencies:
--      tldts-core: 7.0.27
--
-   tldts@7.4.19:
-     dependencies:
-       tldts-core: 7.4.19
-@@ -32628,7 +32401,7 @@ snapshots:
- 
-   tough-cookie@6.0.1:
-     dependencies:
--      tldts: 7.0.27
-+      tldts: 7.4.19
- 
-   tr46@0.0.3: {}
- 
-@@ -32703,7 +32476,7 @@ snapshots:
- 
-   tsx@4.21.0:
-     dependencies:
--      esbuild: 0.27.2
-+      esbuild: 0.27.3
-       get-tsconfig: 4.13.0
-     optionalDependencies:
-       fsevents: 2.3.3
-@@ -33023,7 +32796,7 @@ snapshots:
-     dependencies:
-       '@jridgewell/remapping': 2.3.5
-       acorn: 8.17.0
--      picomatch: 4.0.5
-+      picomatch: 4.0.7
-       webpack-virtual-modules: 0.6.2
- 
-   unsplash-js@7.0.20: {}
-@@ -33143,7 +32916,7 @@ snapshots:
-   vite-node@1.6.1(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1):
-     dependencies:
-       cac: 6.7.14
--      debug: 4.4.3(supports-color@10.2.2)
-+      debug: 4.4.3
-       pathe: 1.1.2
-       picocolors: 1.1.1
-       vite: 5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)
-@@ -33323,7 +33096,7 @@ snapshots:
-       '@vitest/utils': 1.6.1
-       acorn-walk: 8.3.4
-       chai: 4.5.0
--      debug: 4.4.3(supports-color@10.2.2)
-+      debug: 4.4.3
-       execa: 8.0.1
-       local-pkg: 0.5.1
-       magic-string: 0.30.21
-@@ -33569,8 +33342,6 @@ snapshots:
-     transitivePeerDependencies:
-       - debug
- 
--  wasm-feature-detect@1.9.0: {}
--
-   weakmap-polyfill@2.0.4: {}
- 
-   web-namespaces@2.0.1: {}
-@@ -33927,8 +33698,6 @@ snapshots:
- 
-   zimmerframe@1.1.4: {}
- 
--  zlibjs@0.3.1: {}
--
-   zod-openapi@5.4.5(zod@4.2.1):
-     dependencies:
-       zod: 4.2.1
 -- 
 2.43.0
 

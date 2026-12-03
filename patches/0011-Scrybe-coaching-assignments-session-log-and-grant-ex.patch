@@ -1,7 +1,8 @@
-From 28eeb4f99744962fa03c9ca4477e60217a6763ea Mon Sep 17 00:00:00 2001
+From 991e4b007e3ded89aff124c44d980654d8fbb182 Mon Sep 17 00:00:00 2001
 From: Scrybe Solutions <dev@scrybesolutions.com>
 Date: Sun, 8 Nov 2026 20:56:30 -0800
-Subject: [PATCH] Scrybe: coaching (assignments, session log) and grant exports
+Subject: [PATCH 11/19] Scrybe: coaching (assignments, session log) and grant
+ exports
 
 - Admins assign a coach (tutor) to each participant; coaches see only theirs
 - Participant view for staff: courses, credit steps, goals, letters, sessions;
@@ -34,7 +35,7 @@ Claude-Session: https://claude.ai/code/session_01KvbYiLx83QyswKKtxCWAHs
 
 diff --git a/apps/api/src/routes/scrybe/coaching.ts b/apps/api/src/routes/scrybe/coaching.ts
 new file mode 100644
-index 0000000..a8149fe
+index 00000000..a8149fe5
 --- /dev/null
 +++ b/apps/api/src/routes/scrybe/coaching.ts
 @@ -0,0 +1,486 @@
@@ -525,7 +526,7 @@ index 0000000..a8149fe
 +    });
 +  });
 diff --git a/apps/api/src/routes/scrybe/disputes.ts b/apps/api/src/routes/scrybe/disputes.ts
-index fc389b6..c5b8beb 100644
+index fc389b68..c5b8beb8 100644
 --- a/apps/api/src/routes/scrybe/disputes.ts
 +++ b/apps/api/src/routes/scrybe/disputes.ts
 @@ -21,6 +21,9 @@ import { orgMemberMiddleware } from '@api/middlewares/org-member';
@@ -539,7 +540,7 @@ index fc389b6..c5b8beb 100644
    ready ??= (async () => {
      await db.execute(sql`
 diff --git a/apps/api/src/routes/scrybe/goals.ts b/apps/api/src/routes/scrybe/goals.ts
-index 36afc44..6e2c7c0 100644
+index 36afc441..6e2c7c0d 100644
 --- a/apps/api/src/routes/scrybe/goals.ts
 +++ b/apps/api/src/routes/scrybe/goals.ts
 @@ -26,6 +26,9 @@ import { orgMemberMiddleware } from '@api/middlewares/org-member';
@@ -563,7 +564,7 @@ index 36afc44..6e2c7c0 100644
  export const goalsRouter = new Hono()
    .get('/goals', authMiddleware, orgMemberMiddleware, async (c) => {
 diff --git a/apps/api/src/routes/scrybe/index.ts b/apps/api/src/routes/scrybe/index.ts
-index ec105ac..325846c 100644
+index ec105ac7..325846c1 100644
 --- a/apps/api/src/routes/scrybe/index.ts
 +++ b/apps/api/src/routes/scrybe/index.ts
 @@ -11,6 +11,7 @@
@@ -592,7 +593,7 @@ index ec105ac..325846c 100644
      const orgId = c.req.header('cio-org-id')!;
 diff --git a/apps/dashboard/src/lib/features/scrybe/coaching.svelte b/apps/dashboard/src/lib/features/scrybe/coaching.svelte
 new file mode 100644
-index 0000000..8a17a2a
+index 00000000..8a17a2a8
 --- /dev/null
 +++ b/apps/dashboard/src/lib/features/scrybe/coaching.svelte
 @@ -0,0 +1,398 @@
@@ -995,7 +996,7 @@ index 0000000..8a17a2a
 +  {/if}
 +</div>
 diff --git a/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte b/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
-index fe97cee..1b69948 100644
+index fe97cee7..1b69948a 100644
 --- a/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
 +++ b/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
 @@ -29,19 +29,19 @@
@@ -1022,7 +1023,7 @@ index fe97cee..1b69948 100644
    ] as const;
    async function loadConsent() {
 diff --git a/apps/dashboard/src/lib/features/scrybe/impact.svelte b/apps/dashboard/src/lib/features/scrybe/impact.svelte
-index 1ebdce9..4403271 100644
+index 1ebdce95..44032711 100644
 --- a/apps/dashboard/src/lib/features/scrybe/impact.svelte
 +++ b/apps/dashboard/src/lib/features/scrybe/impact.svelte
 @@ -2,8 +2,33 @@
@@ -1093,7 +1094,7 @@ index 1ebdce9..4403271 100644
        {#each [['People reached', t.members, 'members in the academy'], ['Enrollments', t.enrollments, `across ${t.courses} workshops`], ['Completion rate', `${pct(t.completions, t.enrollments)}%`, `${t.completions} finished`], ['Certificates', t.certificates, 'issued']] as [label, value, sub]}
          <Card.Root>
 diff --git a/apps/dashboard/src/lib/features/scrybe/my-goals.svelte b/apps/dashboard/src/lib/features/scrybe/my-goals.svelte
-index 3673d3b..0af05ed 100644
+index 3673d3bc..0af05edc 100644
 --- a/apps/dashboard/src/lib/features/scrybe/my-goals.svelte
 +++ b/apps/dashboard/src/lib/features/scrybe/my-goals.svelte
 @@ -28,7 +28,23 @@
@@ -1159,10 +1160,10 @@ index 3673d3b..0af05ed 100644
 +  {/if}
  </div>
 diff --git a/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts b/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts
-index 8f3f8df..983f5b3 100644
+index 1b7e8607..ffe822e2 100644
 --- a/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts
 +++ b/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts
-@@ -209,6 +209,13 @@ export const baseNavConfig: NavItemConfig[] = [
+@@ -217,6 +217,13 @@ export const baseNavConfig: NavItemConfig[] = [
      icon: PeopleIcon,
      matchPattern: '^/org/[^/]+/directory(/.*)?$'
    },
@@ -1178,7 +1179,7 @@ index 8f3f8df..983f5b3 100644
      titleKey: 'org_navigation.community',
 diff --git a/apps/dashboard/src/routes/(app)/org/[slug]/coaching/+page.svelte b/apps/dashboard/src/routes/(app)/org/[slug]/coaching/+page.svelte
 new file mode 100644
-index 0000000..62a2e0c
+index 00000000..62a2e0c6
 --- /dev/null
 +++ b/apps/dashboard/src/routes/(app)/org/[slug]/coaching/+page.svelte
 @@ -0,0 +1,22 @@

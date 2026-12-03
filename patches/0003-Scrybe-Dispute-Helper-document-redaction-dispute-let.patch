@@ -1,7 +1,8 @@
-From c0e076e3782c3975c43a1f9c59b0dc939d73e2f1 Mon Sep 17 00:00:00 2001
+From ab781e681db182b4ac3282e3bad18eb880fcf878 Mon Sep 17 00:00:00 2001
 From: Scrybe Solutions <dev@scrybesolutions.com>
 Date: Sun, 8 Nov 2026 18:06:02 -0800
-Subject: [PATCH] Scrybe: Dispute Helper (document redaction + dispute letters)
+Subject: [PATCH 03/19] Scrybe: Dispute Helper (document redaction + dispute
+ letters)
 
 Upload a photo or PDF, review auto-detected private info, add or remove
 boxes, and save only the blacked-out copy. Generate FCRA 611, 605B and
@@ -29,10 +30,10 @@ Claude-Session: https://claude.ai/code/session_01KvbYiLx83QyswKKtxCWAHs
  create mode 100644 apps/dashboard/src/routes/(app)/lms/disputes/+page.svelte
 
 diff --git a/apps/api/package.json b/apps/api/package.json
-index b1741d0..aec2fea 100644
+index 6e4aa7ce..976bbb28 100644
 --- a/apps/api/package.json
 +++ b/apps/api/package.json
-@@ -56,8 +56,10 @@
+@@ -57,8 +57,10 @@
      "@hono/standard-validator": "^0.1.5",
      "@hono/zod-validator": "^0.7.6",
      "@modelcontextprotocol/sdk": "^1.27.1",
@@ -43,7 +44,7 @@ index b1741d0..aec2fea 100644
      "ai": "^6.0.158",
      "axios": "^1.4.0",
      "css-tree": "^3.2.1",
-@@ -70,6 +72,10 @@
+@@ -71,6 +73,10 @@
      "katex": "^0.16.10",
      "marked": "^7.0.3",
      "nanoid": "^5.1.5",
@@ -56,7 +57,7 @@ index b1741d0..aec2fea 100644
      "zod": "^4.1.8",
 diff --git a/apps/api/src/routes/scrybe/documents.ts b/apps/api/src/routes/scrybe/documents.ts
 new file mode 100644
-index 0000000..b027f9a
+index 00000000..b027f9a0
 --- /dev/null
 +++ b/apps/api/src/routes/scrybe/documents.ts
 @@ -0,0 +1,224 @@
@@ -285,7 +286,7 @@ index 0000000..b027f9a
 +    return c.json({ success: true, data: { id: d.id } });
 +  });
 diff --git a/apps/api/src/routes/scrybe/index.ts b/apps/api/src/routes/scrybe/index.ts
-index 8f7040f..1dfcd38 100644
+index 8f7040fc..1dfcd38d 100644
 --- a/apps/api/src/routes/scrybe/index.ts
 +++ b/apps/api/src/routes/scrybe/index.ts
 @@ -8,6 +8,7 @@
@@ -314,7 +315,7 @@ index 8f7040f..1dfcd38 100644
      const orgId = c.req.header('cio-org-id')!;
 diff --git a/apps/api/src/routes/scrybe/redact.ts b/apps/api/src/routes/scrybe/redact.ts
 new file mode 100644
-index 0000000..5ea1d0c
+index 00000000..5ea1d0cb
 --- /dev/null
 +++ b/apps/api/src/routes/scrybe/redact.ts
 @@ -0,0 +1,259 @@
@@ -579,7 +580,7 @@ index 0000000..5ea1d0c
 +}
 diff --git a/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte b/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
 new file mode 100644
-index 0000000..92a787b
+index 00000000..92a787b6
 --- /dev/null
 +++ b/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
 @@ -0,0 +1,484 @@
@@ -1069,7 +1070,7 @@ index 0000000..92a787b
 +</div>
 diff --git a/apps/dashboard/src/lib/features/scrybe/letters.ts b/apps/dashboard/src/lib/features/scrybe/letters.ts
 new file mode 100644
-index 0000000..5a2b3c9
+index 00000000..5a2b3c9b
 --- /dev/null
 +++ b/apps/dashboard/src/lib/features/scrybe/letters.ts
 @@ -0,0 +1,142 @@
@@ -1216,7 +1217,7 @@ index 0000000..5a2b3c9
 +  ].join('\n');
 +}
 diff --git a/apps/dashboard/src/lib/features/ui/navigation/lms-navigation.ts b/apps/dashboard/src/lib/features/ui/navigation/lms-navigation.ts
-index 483f646..fb7d039 100644
+index 483f6464..fb7d0391 100644
 --- a/apps/dashboard/src/lib/features/ui/navigation/lms-navigation.ts
 +++ b/apps/dashboard/src/lib/features/ui/navigation/lms-navigation.ts
 @@ -8,7 +8,8 @@ import {
@@ -1249,10 +1250,10 @@ index 483f646..fb7d039 100644
      icon: LMS_DESTINATION_ICONS.settings,
      useHashUrl: true,
 diff --git a/apps/dashboard/src/lib/utils/translations/en.json b/apps/dashboard/src/lib/utils/translations/en.json
-index b77d471..2601efb 100644
+index eb4ea33a..1a92ad9f 100644
 --- a/apps/dashboard/src/lib/utils/translations/en.json
 +++ b/apps/dashboard/src/lib/utils/translations/en.json
-@@ -5132,7 +5132,8 @@
+@@ -6187,7 +6187,8 @@
      "settings": "Settings",
      "cohorts": "Cohorts",
      "directory": "Directory",
@@ -1264,7 +1265,7 @@ index b77d471..2601efb 100644
      "view_landing_page": "Home"
 diff --git a/apps/dashboard/src/routes/(app)/lms/disputes/+page.svelte b/apps/dashboard/src/routes/(app)/lms/disputes/+page.svelte
 new file mode 100644
-index 0000000..d918942
+index 00000000..d9189425
 --- /dev/null
 +++ b/apps/dashboard/src/routes/(app)/lms/disputes/+page.svelte
 @@ -0,0 +1,23 @@
@@ -1292,7 +1293,7 @@ index 0000000..d918942
 +  </Page.Body>
 +</Page.Root>
 diff --git a/packages/utils/src/lms/lms-destinations.ts b/packages/utils/src/lms/lms-destinations.ts
-index b41a4d2..e8a7349 100644
+index b41a4d2f..e8a73494 100644
 --- a/packages/utils/src/lms/lms-destinations.ts
 +++ b/packages/utils/src/lms/lms-destinations.ts
 @@ -10,6 +10,7 @@ export const LMS_DESTINATION_KEYS = [

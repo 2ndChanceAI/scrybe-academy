@@ -1,7 +1,8 @@
-From cf2b84dda34c727c83f87c99bcf38f5202c419f9 Mon Sep 17 00:00:00 2001
+From 6c6a60f2af860032dab98cbd51054e0930a5560c Mon Sep 17 00:00:00 2001
 From: Scrybe Solutions <dev@scrybesolutions.com>
 Date: Sun, 8 Nov 2026 20:18:50 -0800
-Subject: [PATCH] Scrybe: polished UI components (styles adapted from 21st.dev)
+Subject: [PATCH 09/19] Scrybe: polished UI components (styles adapted from
+ 21st.dev)
 
 Our own Svelte builds in Scrybe colors, styled after 21st.dev community designs:
 - Progress tracker card for the Credit Journey path (flohoeller, Progress Tracker)
@@ -30,7 +31,7 @@ Claude-Session: https://claude.ai/code/session_01KvbYiLx83QyswKKtxCWAHs
  create mode 100644 apps/dashboard/src/lib/features/scrybe/ui/staged-progress.svelte
 
 diff --git a/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte b/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
-index e134ca7..fe97cee 100644
+index e134ca7d..fe97cee7 100644
 --- a/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
 +++ b/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
 @@ -4,6 +4,9 @@
@@ -152,7 +153,7 @@ index e134ca7..fe97cee 100644
        <Card.Root class="lg:col-span-2">
          <Card.Header>
 diff --git a/apps/dashboard/src/lib/features/scrybe/dispute-finder.svelte b/apps/dashboard/src/lib/features/scrybe/dispute-finder.svelte
-index dd304bf..0178cf1 100644
+index dd304bf1..0178cf12 100644
 --- a/apps/dashboard/src/lib/features/scrybe/dispute-finder.svelte
 +++ b/apps/dashboard/src/lib/features/scrybe/dispute-finder.svelte
 @@ -46,21 +46,32 @@
@@ -194,7 +195,7 @@ index dd304bf..0178cf1 100644
              >
                {o.label}
 diff --git a/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte b/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
-index 1fb19f3..8a297cc 100644
+index 1fb19f3e..8a297ccc 100644
 --- a/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
 +++ b/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
 @@ -22,6 +22,8 @@
@@ -266,7 +267,7 @@ index 1fb19f3..8a297cc 100644
            disputed and it was not fixed" above. We keep only the letter type, who it went to, the company, last 4 digits
 diff --git a/apps/dashboard/src/lib/features/scrybe/ui/choice-cards.svelte b/apps/dashboard/src/lib/features/scrybe/ui/choice-cards.svelte
 new file mode 100644
-index 0000000..33eed29
+index 00000000..33eed295
 --- /dev/null
 +++ b/apps/dashboard/src/lib/features/scrybe/ui/choice-cards.svelte
 @@ -0,0 +1,45 @@
@@ -317,7 +318,7 @@ index 0000000..33eed29
 +</div>
 diff --git a/apps/dashboard/src/lib/features/scrybe/ui/flow-stepper.svelte b/apps/dashboard/src/lib/features/scrybe/ui/flow-stepper.svelte
 new file mode 100644
-index 0000000..0bd4eb0
+index 00000000..0bd4eb05
 --- /dev/null
 +++ b/apps/dashboard/src/lib/features/scrybe/ui/flow-stepper.svelte
 @@ -0,0 +1,30 @@
@@ -353,7 +354,7 @@ index 0000000..0bd4eb0
 +</ol>
 diff --git a/apps/dashboard/src/lib/features/scrybe/ui/progress-tracker.svelte b/apps/dashboard/src/lib/features/scrybe/ui/progress-tracker.svelte
 new file mode 100644
-index 0000000..8180336
+index 00000000..81803363
 --- /dev/null
 +++ b/apps/dashboard/src/lib/features/scrybe/ui/progress-tracker.svelte
 @@ -0,0 +1,39 @@
@@ -398,7 +399,7 @@ index 0000000..8180336
 +</div>
 diff --git a/apps/dashboard/src/lib/features/scrybe/ui/score-tile.svelte b/apps/dashboard/src/lib/features/scrybe/ui/score-tile.svelte
 new file mode 100644
-index 0000000..465afd6
+index 00000000..465afd61
 --- /dev/null
 +++ b/apps/dashboard/src/lib/features/scrybe/ui/score-tile.svelte
 @@ -0,0 +1,62 @@
@@ -466,7 +467,7 @@ index 0000000..465afd6
 +</div>
 diff --git a/apps/dashboard/src/lib/features/scrybe/ui/staged-progress.svelte b/apps/dashboard/src/lib/features/scrybe/ui/staged-progress.svelte
 new file mode 100644
-index 0000000..0879656
+index 00000000..08796566
 --- /dev/null
 +++ b/apps/dashboard/src/lib/features/scrybe/ui/staged-progress.svelte
 @@ -0,0 +1,42 @@

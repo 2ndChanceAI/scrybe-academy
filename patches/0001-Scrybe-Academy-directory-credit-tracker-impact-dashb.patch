@@ -1,8 +1,8 @@
-From dd265566c649cbd2aab1bf03718f975966fe53dd Mon Sep 17 00:00:00 2001
+From 7cdbb7fa12235b92160a2207946914a11c20ec6f Mon Sep 17 00:00:00 2001
 From: Scrybe Solutions <rj@scrybesolutions.com>
 Date: Sun, 8 Nov 2026 17:42:14 -0800
-Subject: [PATCH] Scrybe Academy: directory, credit tracker, impact dashboard,
- Wix intake
+Subject: [PATCH 01/19] Scrybe Academy: directory, credit tracker, impact
+ dashboard, Wix intake
 
 ---
  apps/api/src/app.ts                           |   2 +
@@ -33,18 +33,18 @@ Subject: [PATCH] Scrybe Academy: directory, credit tracker, impact dashboard,
  create mode 100644 apps/dashboard/src/routes/(app)/org/[slug]/impact/+page.svelte
 
 diff --git a/apps/api/src/app.ts b/apps/api/src/app.ts
-index 741f804..c49b305 100644
+index 228e611b..3a2d35bc 100644
 --- a/apps/api/src/app.ts
 +++ b/apps/api/src/app.ts
-@@ -57,6 +57,7 @@ import { cohortRouter } from '@api/routes/cohort';
+@@ -63,6 +63,7 @@ import { analyticsRouter } from '@api/routes/analytics';
  import { publicCourseRouter, orgSiteOgRouter } from '@api/routes/org-site';
  import { publicWidgetsRouter } from '@api/routes/widgets';
  import { reportRouter } from '@api/routes/report';
 +import { scrybeRouter } from '@api/routes/scrybe';
  import rateLimiter from '@api/middlewares/rate-limiter';
- import { secureHeaders } from 'hono/secure-headers';
+ import { apiSecureHeadersMiddleware } from '@api/middlewares/secure-headers';
  import { signupGuard } from '@api/middlewares/signup-guard';
-@@ -281,6 +282,7 @@ export const app = new Hono()
+@@ -292,6 +293,7 @@ export const app = new Hono()
    .route('/unsplash', unsplashRouter)
    .route('/widgets', publicWidgetsRouter)
    .route('/report', reportRouter)
@@ -54,7 +54,7 @@ index 741f804..c49b305 100644
    .route('/oauth', oauthRouter)
 diff --git a/apps/api/src/routes/scrybe/index.ts b/apps/api/src/routes/scrybe/index.ts
 new file mode 100644
-index 0000000..126e961
+index 00000000..126e961e
 --- /dev/null
 +++ b/apps/api/src/routes/scrybe/index.ts
 @@ -0,0 +1,228 @@
@@ -288,7 +288,7 @@ index 0000000..126e961
 +  });
 diff --git a/apps/dashboard/src/lib/features/scrybe/api.ts b/apps/dashboard/src/lib/features/scrybe/api.ts
 new file mode 100644
-index 0000000..33c3d1c
+index 00000000..33c3d1cb
 --- /dev/null
 +++ b/apps/dashboard/src/lib/features/scrybe/api.ts
 @@ -0,0 +1,57 @@
@@ -351,7 +351,7 @@ index 0000000..33c3d1c
 +};
 diff --git a/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte b/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
 new file mode 100644
-index 0000000..f659d93
+index 00000000..f659d930
 --- /dev/null
 +++ b/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
 @@ -0,0 +1,214 @@
@@ -571,7 +571,7 @@ index 0000000..f659d93
 +</div>
 diff --git a/apps/dashboard/src/lib/features/scrybe/directory.svelte b/apps/dashboard/src/lib/features/scrybe/directory.svelte
 new file mode 100644
-index 0000000..726d5a0
+index 00000000..726d5a0b
 --- /dev/null
 +++ b/apps/dashboard/src/lib/features/scrybe/directory.svelte
 @@ -0,0 +1,156 @@
@@ -733,7 +733,7 @@ index 0000000..726d5a0
 +</div>
 diff --git a/apps/dashboard/src/lib/features/scrybe/impact.svelte b/apps/dashboard/src/lib/features/scrybe/impact.svelte
 new file mode 100644
-index 0000000..d062783
+index 00000000..d0627838
 --- /dev/null
 +++ b/apps/dashboard/src/lib/features/scrybe/impact.svelte
 @@ -0,0 +1,135 @@
@@ -873,7 +873,7 @@ index 0000000..d062783
 +  </div>
 +{/if}
 diff --git a/apps/dashboard/src/lib/features/ui/navigation/lms-navigation.ts b/apps/dashboard/src/lib/features/ui/navigation/lms-navigation.ts
-index b2fa348..483f646 100644
+index b2fa348a..483f6464 100644
 --- a/apps/dashboard/src/lib/features/ui/navigation/lms-navigation.ts
 +++ b/apps/dashboard/src/lib/features/ui/navigation/lms-navigation.ts
 @@ -6,7 +6,9 @@ import {
@@ -912,20 +912,21 @@ index b2fa348..483f646 100644
      icon: LMS_DESTINATION_ICONS.settings,
      useHashUrl: true,
 diff --git a/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts b/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts
-index 774be3f..b8c29b7 100644
+index f6c4e2a0..d189632a 100644
 --- a/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts
 +++ b/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts
-@@ -118,13 +118,25 @@ export const baseNavConfig: NavItemConfig[] = [
-     path: '/stats',
+@@ -119,7 +119,7 @@ export const baseNavConfig: NavItemConfig[] = [
+     path: '/analytics',
      icon: ChartColumnIcon,
      useHashUrl: true,
--    matchPattern: '^/org/[^/]+/(analytics|compliance)(/.*)?$',
-+    matchPattern: '^/org/[^/]+/(analytics|compliance|impact|credit)(/.*)?$',
+-    matchPattern: '^/org/[^/]+/analytics(/.*)?$',
++    matchPattern: '^/org/[^/]+/(analytics|impact|credit)(/.*)?$',
      items: [
        {
-         titleKey: 'org_navigation.analytics',
-         path: '/analytics',
-         matchPattern: '^/org/[^/]+/analytics(/.*)?$'
+         titleKey: 'org_navigation.org_analytics',
+@@ -132,6 +132,18 @@ export const baseNavConfig: NavItemConfig[] = [
+         path: '/analytics/marketing',
+         matchPattern: '^/org/[^/]+/analytics/marketing(/.*)?$'
        },
 +      {
 +        titleKey: 'Impact',
@@ -941,9 +942,9 @@ index 774be3f..b8c29b7 100644
 +      },
        {
          titleKey: 'org_navigation.compliance',
-         path: '/compliance',
-@@ -190,6 +202,13 @@ export const baseNavConfig: NavItemConfig[] = [
-     upgradeResource: 'students',
+         path: '/analytics/compliance',
+@@ -198,6 +210,13 @@ export const baseNavConfig: NavItemConfig[] = [
+     countKey: 'audience',
      matchPattern: '^/org/[^/]+/audience(/.*)?$' // Matches nested routes
    },
 +  {
@@ -957,10 +958,10 @@ index 774be3f..b8c29b7 100644
      group: 'people',
      titleKey: 'org_navigation.community',
 diff --git a/apps/dashboard/src/lib/utils/translations/en.json b/apps/dashboard/src/lib/utils/translations/en.json
-index 815d858..b77d471 100644
+index b54ba20a..eb4ea33a 100644
 --- a/apps/dashboard/src/lib/utils/translations/en.json
 +++ b/apps/dashboard/src/lib/utils/translations/en.json
-@@ -5130,7 +5130,9 @@
+@@ -6185,7 +6185,9 @@
      "explore": "Explore",
      "help": "Help",
      "settings": "Settings",
@@ -973,7 +974,7 @@ index 815d858..b77d471 100644
      "view_landing_page": "Home"
 diff --git a/apps/dashboard/src/routes/(app)/lms/credit/+page.svelte b/apps/dashboard/src/routes/(app)/lms/credit/+page.svelte
 new file mode 100644
-index 0000000..7e0d830
+index 00000000..7e0d830b
 --- /dev/null
 +++ b/apps/dashboard/src/routes/(app)/lms/credit/+page.svelte
 @@ -0,0 +1,20 @@
@@ -999,7 +1000,7 @@ index 0000000..7e0d830
 +</Page.Root>
 diff --git a/apps/dashboard/src/routes/(app)/lms/directory/+page.svelte b/apps/dashboard/src/routes/(app)/lms/directory/+page.svelte
 new file mode 100644
-index 0000000..48e4d4d
+index 00000000..48e4d4d0
 --- /dev/null
 +++ b/apps/dashboard/src/routes/(app)/lms/directory/+page.svelte
 @@ -0,0 +1,20 @@
@@ -1025,7 +1026,7 @@ index 0000000..48e4d4d
 +</Page.Root>
 diff --git a/apps/dashboard/src/routes/(app)/org/[slug]/credit/+page.svelte b/apps/dashboard/src/routes/(app)/org/[slug]/credit/+page.svelte
 new file mode 100644
-index 0000000..1992516
+index 00000000..19925161
 --- /dev/null
 +++ b/apps/dashboard/src/routes/(app)/org/[slug]/credit/+page.svelte
 @@ -0,0 +1,20 @@
@@ -1051,7 +1052,7 @@ index 0000000..1992516
 +</Page.Root>
 diff --git a/apps/dashboard/src/routes/(app)/org/[slug]/directory/+page.svelte b/apps/dashboard/src/routes/(app)/org/[slug]/directory/+page.svelte
 new file mode 100644
-index 0000000..48e4d4d
+index 00000000..48e4d4d0
 --- /dev/null
 +++ b/apps/dashboard/src/routes/(app)/org/[slug]/directory/+page.svelte
 @@ -0,0 +1,20 @@
@@ -1077,7 +1078,7 @@ index 0000000..48e4d4d
 +</Page.Root>
 diff --git a/apps/dashboard/src/routes/(app)/org/[slug]/impact/+page.svelte b/apps/dashboard/src/routes/(app)/org/[slug]/impact/+page.svelte
 new file mode 100644
-index 0000000..aaf51d5
+index 00000000..aaf51d57
 --- /dev/null
 +++ b/apps/dashboard/src/routes/(app)/org/[slug]/impact/+page.svelte
 @@ -0,0 +1,20 @@
@@ -1102,7 +1103,7 @@ index 0000000..aaf51d5
 +  </Page.Body>
 +</Page.Root>
 diff --git a/packages/utils/src/lms/lms-destinations.ts b/packages/utils/src/lms/lms-destinations.ts
-index 9cff32c..b41a4d2 100644
+index 9cff32c4..b41a4d2f 100644
 --- a/packages/utils/src/lms/lms-destinations.ts
 +++ b/packages/utils/src/lms/lms-destinations.ts
 @@ -8,6 +8,8 @@ export const LMS_DESTINATION_KEYS = [

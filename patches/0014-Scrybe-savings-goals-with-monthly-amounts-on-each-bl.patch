@@ -1,7 +1,8 @@
-From a629cd4e3b145e7136c3e0560e63aa250037676a Mon Sep 17 00:00:00 2001
+From ca7432e66216fe0f2ac1e7cb9e36e013873e2330 Mon Sep 17 00:00:00 2001
 From: Scrybe Solutions <dev@scrybesolutions.com>
 Date: Tue, 10 Nov 2026 07:32:31 -0800
-Subject: [PATCH] Scrybe: savings goals with monthly amounts on each block
+Subject: [PATCH 14/19] Scrybe: savings goals with monthly amounts on each
+ block
 
 - "My own goal" takes an optional total to save; it is split across the
   months (or weeks) and each calendar block shows what to put away
@@ -21,7 +22,7 @@ Claude-Session: https://claude.ai/code/session_01KvbYiLx83QyswKKtxCWAHs
  3 files changed, 283 insertions(+), 25 deletions(-)
 
 diff --git a/apps/api/src/routes/scrybe/goals.ts b/apps/api/src/routes/scrybe/goals.ts
-index 6e2c7c0..b354be4 100644
+index 6e2c7c0d..b354be4d 100644
 --- a/apps/api/src/routes/scrybe/goals.ts
 +++ b/apps/api/src/routes/scrybe/goals.ts
 @@ -6,7 +6,7 @@
@@ -89,7 +90,7 @@ index 6e2c7c0..b354be4 100644
          completed_at = case when ${b.status ?? null} = 'done' then now() when ${b.status ?? null} = 'active' then null else completed_at end
        where id = ${id}`);
 diff --git a/apps/dashboard/src/lib/features/scrybe/goals.ts b/apps/dashboard/src/lib/features/scrybe/goals.ts
-index a4d0eb9..f33070e 100644
+index a4d0eb9b..f33070e0 100644
 --- a/apps/dashboard/src/lib/features/scrybe/goals.ts
 +++ b/apps/dashboard/src/lib/features/scrybe/goals.ts
 @@ -19,6 +19,7 @@ export type Goal = {
@@ -216,7 +217,7 @@ index a4d0eb9..f33070e 100644
          ? { label: 'Done', tone: 'done' }
          : { label: `${Math.round(sum.pct)}% of ${s.targetCount}%`, tone: 'neutral' };
 diff --git a/apps/dashboard/src/lib/features/scrybe/my-goals.svelte b/apps/dashboard/src/lib/features/scrybe/my-goals.svelte
-index 0af05ed..8ec6b9d 100644
+index 0af05edc..8ec6b9d8 100644
 --- a/apps/dashboard/src/lib/features/scrybe/my-goals.svelte
 +++ b/apps/dashboard/src/lib/features/scrybe/my-goals.svelte
 @@ -14,6 +14,11 @@

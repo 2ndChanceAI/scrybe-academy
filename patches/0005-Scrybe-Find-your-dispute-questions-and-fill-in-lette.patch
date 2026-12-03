@@ -1,7 +1,7 @@
-From 6428e009cadf8c441526be445c7806e28cb78dd4 Mon Sep 17 00:00:00 2001
+From e90dbf980446e2ef1059113aad12fb454664a117 Mon Sep 17 00:00:00 2001
 From: Scrybe Solutions <dev@scrybesolutions.com>
 Date: Sun, 8 Nov 2026 18:43:08 -0800
-Subject: [PATCH] Scrybe: Find your dispute questions and fill-in letter
+Subject: [PATCH 05/19] Scrybe: Find your dispute questions and fill-in letter
  sections
 
 - Guided questions map a situation to the CFPB complaint category (product, issue,
@@ -26,7 +26,7 @@ Claude-Session: https://claude.ai/code/session_01KvbYiLx83QyswKKtxCWAHs
  create mode 100644 apps/dashboard/src/lib/features/scrybe/situations.ts
 
 diff --git a/apps/api/src/routes/scrybe/documents.ts b/apps/api/src/routes/scrybe/documents.ts
-index 2b3b7b5..2da130d 100644
+index 2b3b7b5e..2da130da 100644
 --- a/apps/api/src/routes/scrybe/documents.ts
 +++ b/apps/api/src/routes/scrybe/documents.ts
 @@ -86,7 +86,7 @@ const clean = (max: number) =>
@@ -40,7 +40,7 @@ index 2b3b7b5..2da130d 100644
    recipient: clean(160).pipe(z.string().min(2)),
 diff --git a/apps/dashboard/src/lib/features/scrybe/dispute-finder.svelte b/apps/dashboard/src/lib/features/scrybe/dispute-finder.svelte
 new file mode 100644
-index 0000000..5515d04
+index 00000000..5515d040
 --- /dev/null
 +++ b/apps/dashboard/src/lib/features/scrybe/dispute-finder.svelte
 @@ -0,0 +1,131 @@
@@ -176,7 +176,7 @@ index 0000000..5515d04
 +  </Card.Content>
 +</Card.Root>
 diff --git a/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte b/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
-index edc9699..84e98f8 100644
+index edc96993..84e98f8f 100644
 --- a/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
 +++ b/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
 @@ -8,7 +8,21 @@
@@ -561,7 +561,7 @@ index edc9699..84e98f8 100644
          </div>
        {/if}
 diff --git a/apps/dashboard/src/lib/features/scrybe/letters.ts b/apps/dashboard/src/lib/features/scrybe/letters.ts
-index 5a2b3c9..578641d 100644
+index 5a2b3c9b..578641d4 100644
 --- a/apps/dashboard/src/lib/features/scrybe/letters.ts
 +++ b/apps/dashboard/src/lib/features/scrybe/letters.ts
 @@ -3,7 +3,7 @@
@@ -863,7 +863,7 @@ index 5a2b3c9..578641d 100644
  }
 diff --git a/apps/dashboard/src/lib/features/scrybe/situations.ts b/apps/dashboard/src/lib/features/scrybe/situations.ts
 new file mode 100644
-index 0000000..c0401fa
+index 00000000..c0401fa6
 --- /dev/null
 +++ b/apps/dashboard/src/lib/features/scrybe/situations.ts
 @@ -0,0 +1,591 @@

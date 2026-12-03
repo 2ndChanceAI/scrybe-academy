@@ -1,7 +1,7 @@
-From aef729692d9b78c1d612151395157cd815caf38c Mon Sep 17 00:00:00 2001
+From 8bdcdaf5e924158a4a0ab601dce991f60f2fd73f Mon Sep 17 00:00:00 2001
 From: Scrybe Solutions <rj@scrybesolutions.com>
 Date: Sun, 8 Nov 2026 17:52:28 -0800
-Subject: [PATCH 2/2] Scrybe Academy: Wix Sync (outgoing events to Wix
+Subject: [PATCH 02/19] Scrybe Academy: Wix Sync (outgoing events to Wix
  automations)
 
 ---
@@ -16,7 +16,7 @@ Subject: [PATCH 2/2] Scrybe Academy: Wix Sync (outgoing events to Wix
  create mode 100644 apps/dashboard/src/routes/(app)/org/[slug]/wix-sync/+page.svelte
 
 diff --git a/apps/api/src/routes/scrybe/index.ts b/apps/api/src/routes/scrybe/index.ts
-index 126e961..8f7040f 100644
+index 126e961e..8f7040fc 100644
 --- a/apps/api/src/routes/scrybe/index.ts
 +++ b/apps/api/src/routes/scrybe/index.ts
 @@ -7,6 +7,7 @@
@@ -47,7 +47,7 @@ index 126e961..8f7040f 100644
      const orgId = c.req.header('cio-org-id')!;
 diff --git a/apps/api/src/routes/scrybe/wix-sync.ts b/apps/api/src/routes/scrybe/wix-sync.ts
 new file mode 100644
-index 0000000..6dee828
+index 00000000..6dee828d
 --- /dev/null
 +++ b/apps/api/src/routes/scrybe/wix-sync.ts
 @@ -0,0 +1,224 @@
@@ -277,7 +277,7 @@ index 0000000..6dee828
 +  });
 diff --git a/apps/dashboard/src/lib/features/scrybe/wix-sync.svelte b/apps/dashboard/src/lib/features/scrybe/wix-sync.svelte
 new file mode 100644
-index 0000000..4861d08
+index 00000000..4861d088
 --- /dev/null
 +++ b/apps/dashboard/src/lib/features/scrybe/wix-sync.svelte
 @@ -0,0 +1,130 @@
@@ -412,10 +412,10 @@ index 0000000..4861d08
 +  </Card.Root>
 +</div>
 diff --git a/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts b/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts
-index b8c29b7..8f3f8df 100644
+index d189632a..1b7e8607 100644
 --- a/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts
 +++ b/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts
-@@ -238,6 +238,15 @@ export const baseNavConfig: NavItemConfig[] = [
+@@ -246,6 +246,15 @@ export const baseNavConfig: NavItemConfig[] = [
        { path: 'zapier', titleKey: 'automation.tabs.zapier' }
      ]
    },
@@ -433,7 +433,7 @@ index b8c29b7..8f3f8df 100644
      path: '/settings',
 diff --git a/apps/dashboard/src/routes/(app)/org/[slug]/wix-sync/+page.svelte b/apps/dashboard/src/routes/(app)/org/[slug]/wix-sync/+page.svelte
 new file mode 100644
-index 0000000..9b1e6c3
+index 00000000..9b1e6c37
 --- /dev/null
 +++ b/apps/dashboard/src/routes/(app)/org/[slug]/wix-sync/+page.svelte
 @@ -0,0 +1,20 @@

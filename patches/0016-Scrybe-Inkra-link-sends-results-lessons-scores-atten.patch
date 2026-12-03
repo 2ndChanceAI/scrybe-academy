@@ -1,7 +1,7 @@
-From b977b3cf0ecab95b1321536e600b2d377fb57cc9 Mon Sep 17 00:00:00 2001
+From 14f49940b603c6ba9ada2daccda9a3398097ee0d Mon Sep 17 00:00:00 2001
 From: Scrybe Solutions <rj@scrybesolutions.com>
 Date: Wed, 2 Dec 2026 21:09:05 -0800
-Subject: [PATCH] Scrybe: Inkra link sends results (lessons, scores,
+Subject: [PATCH 16/19] Scrybe: Inkra link sends results (lessons, scores,
  attendance, certificates, credit, goals) with a credit sharing policy
 
 ---

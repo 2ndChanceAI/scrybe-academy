@@ -1,7 +1,8 @@
-From c82399eaed9af76f7147483fb3368dda1ab84605 Mon Sep 17 00:00:00 2001
+From bf7066bb1558b2f75e3fe25a53c929ce708e429c Mon Sep 17 00:00:00 2001
 From: Scrybe Solutions <dev@scrybesolutions.com>
 Date: Sun, 8 Nov 2026 20:04:28 -0800
-Subject: [PATCH] Scrybe: participant choice for credit information sharing
+Subject: [PATCH 08/19] Scrybe: participant choice for credit information
+ sharing
 
 Each participant picks who sees their credit info (nothing pre-selected; private until saved):
 - Only me: hidden from staff, nothing sent to Wix
@@ -22,7 +23,7 @@ Claude-Session: https://claude.ai/code/session_01KvbYiLx83QyswKKtxCWAHs
  5 files changed, 217 insertions(+), 26 deletions(-)
 
 diff --git a/apps/api/src/routes/scrybe/index.ts b/apps/api/src/routes/scrybe/index.ts
-index d578ccd..aa7edef 100644
+index d578ccd6..aa7edeff 100644
 --- a/apps/api/src/routes/scrybe/index.ts
 +++ b/apps/api/src/routes/scrybe/index.ts
 @@ -3,7 +3,8 @@
@@ -170,7 +171,7 @@ index d578ccd..aa7edef 100644
      return c.json({ success: true, data: { totals, perCourse, scoreChange, byKind } });
    })
 diff --git a/apps/api/src/routes/scrybe/wix-sync.ts b/apps/api/src/routes/scrybe/wix-sync.ts
-index 79d2811..cbc5ce8 100644
+index 79d28116..cbc5ce80 100644
 --- a/apps/api/src/routes/scrybe/wix-sync.ts
 +++ b/apps/api/src/routes/scrybe/wix-sync.ts
 @@ -44,6 +44,15 @@ export function ensureSyncTables() {
@@ -210,7 +211,7 @@ index 79d2811..cbc5ce8 100644
      const full = String(r.fullname ?? '').trim();
      const [firstName, ...rest] = full.split(' ');
 diff --git a/apps/dashboard/src/lib/features/scrybe/api.ts b/apps/dashboard/src/lib/features/scrybe/api.ts
-index 33c3d1c..28e803e 100644
+index 33c3d1cb..28e803ee 100644
 --- a/apps/dashboard/src/lib/features/scrybe/api.ts
 +++ b/apps/dashboard/src/lib/features/scrybe/api.ts
 @@ -45,7 +45,9 @@ export type Milestone = {
@@ -224,7 +225,7 @@ index 33c3d1c..28e803e 100644
    totals: Record<
      'members' | 'courses' | 'enrollments' | 'completions' | 'certificates' | 'creditParticipants' | 'creditMilestones',
 diff --git a/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte b/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
-index f659d93..e134ca7 100644
+index f659d930..e134ca7d 100644
 --- a/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
 +++ b/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
 @@ -3,7 +3,7 @@
@@ -449,7 +450,7 @@ index f659d93..e134ca7 100644
                <span>{m.kind}{m.note ? `: ${m.note}` : ''}</span>
                <span class="text-muted-foreground">{m.score ? `${m.score} · ` : ''}{m.recordedOn}</span>
 diff --git a/apps/dashboard/src/lib/features/scrybe/impact.svelte b/apps/dashboard/src/lib/features/scrybe/impact.svelte
-index cb600d0..1ebdce9 100644
+index cb600d07..1ebdce95 100644
 --- a/apps/dashboard/src/lib/features/scrybe/impact.svelte
 +++ b/apps/dashboard/src/lib/features/scrybe/impact.svelte
 @@ -32,7 +32,7 @@

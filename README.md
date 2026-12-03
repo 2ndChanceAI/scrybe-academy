@@ -6,7 +6,7 @@ The idea came from my own life. I came home from incarceration with a 495 credit
 
 ![Scrybe Academy home](screenshots/05-after-scrybe-academy-home.jpg)
 
-## What I built (17 patches)
+## What I built (19 patches)
 
 | Feature | What it does |
 |---|---|
@@ -20,7 +20,7 @@ The idea came from my own life. I came home from incarceration with a 495 credit
 | **Impact dashboard** | People reached, enrollments, completion rate, certificates and credit outcomes |
 | **AAN Directory** | Members and partner organizations of the Advocacy and Access Network |
 | **Wix intake and Wix Sync** | Website sign-ups enroll people; academy activity flows back to Wix automations |
-| **Inkra link** | Two-way link with [Inkra](https://github.com/2ndChanceAI/inkra-showcase) over signed requests. Learners in courses linked to an Inkra program join that program's roster (new people are created there as Pending for staff review), and clients Inkra staff enroll get an invite to the course. Each participant's results go to their case record: course completions, lessons, exercise scores, attendance, certificates, credit milestones and goal progress. Credit data follows the participant's choice, or the program's when a grant requires it (participants see a notice). Credit notes and dollar amounts are never sent |
+| **Inkra link** | Two-way link with [Inkra](https://github.com/2ndChanceAI/inkra-showcase) over signed requests. Learners in courses linked to an Inkra program join that program's roster (new people are created there as Pending for staff review), and clients Inkra staff enroll get an invite to the course. Each participant's results go to their case record: course completions, lessons, exercise scores, attendance, certificates, credit milestones and goal progress. Credit data follows the participant's choice, or the program's when a grant requires it (participants see a notice). Credit notes, dollar amounts and goal titles are never sent, and only learners who confirmed their email are sent |
 
 ## Screenshots
 
@@ -55,10 +55,11 @@ More in [screenshots/](screenshots/). All names and numbers shown are test data.
 
 ## Status
 
-Built and tested on a local copy of ClassroomIO in November 2026. Not yet deployed. To try it, apply the patches to a ClassroomIO checkout in order:
+Built and tested on a local copy of ClassroomIO in November 2026, and moved onto ClassroomIO `c94def65` (December 2026). Not yet deployed. To try it, apply the patches to that ClassroomIO commit in order:
 
 ```
-git am patches/000*.patch patches/001*.patch
+git checkout c94def65
+git am patches/*.patch
 pnpm install
 ```
 

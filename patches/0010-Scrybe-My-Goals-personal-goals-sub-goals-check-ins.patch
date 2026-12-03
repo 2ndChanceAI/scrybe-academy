@@ -1,7 +1,7 @@
-From 25833f2eb3729b144500de6143c24d6fdc9ac67e Mon Sep 17 00:00:00 2001
+From 24ae243dd0d7eb3bdeee26be36099d614ff0af74 Mon Sep 17 00:00:00 2001
 From: Scrybe Solutions <dev@scrybesolutions.com>
 Date: Sun, 8 Nov 2026 20:37:26 -0800
-Subject: [PATCH] Scrybe: My Goals (personal goals, sub-goals, check-ins)
+Subject: [PATCH 10/19] Scrybe: My Goals (personal goals, sub-goals, check-ins)
 
 - Templates: graduate a secured card, pay off a loan (amount, term, payment,
   optional pay-it-off-sooner target), or a custom monthly/weekly goal
@@ -32,7 +32,7 @@ Claude-Session: https://claude.ai/code/session_01KvbYiLx83QyswKKtxCWAHs
 
 diff --git a/apps/api/src/routes/scrybe/goals.ts b/apps/api/src/routes/scrybe/goals.ts
 new file mode 100644
-index 0000000..36afc44
+index 00000000..36afc441
 --- /dev/null
 +++ b/apps/api/src/routes/scrybe/goals.ts
 @@ -0,0 +1,261 @@
@@ -298,7 +298,7 @@ index 0000000..36afc44
 +    return c.json({ success: true, data: null });
 +  });
 diff --git a/apps/api/src/routes/scrybe/index.ts b/apps/api/src/routes/scrybe/index.ts
-index aa7edef..ec105ac 100644
+index aa7edeff..ec105ac7 100644
 --- a/apps/api/src/routes/scrybe/index.ts
 +++ b/apps/api/src/routes/scrybe/index.ts
 @@ -10,6 +10,7 @@
@@ -327,7 +327,7 @@ index aa7edef..ec105ac 100644
      const orgId = c.req.header('cio-org-id')!;
 diff --git a/apps/dashboard/src/lib/features/scrybe/goals.ts b/apps/dashboard/src/lib/features/scrybe/goals.ts
 new file mode 100644
-index 0000000..a4d0eb9
+index 00000000..a4d0eb9b
 --- /dev/null
 +++ b/apps/dashboard/src/lib/features/scrybe/goals.ts
 @@ -0,0 +1,184 @@
@@ -517,7 +517,7 @@ index 0000000..a4d0eb9
 +export const subDone = (g: Goal, s: SubGoal) => subStatus(g, s).tone === 'done';
 diff --git a/apps/dashboard/src/lib/features/scrybe/my-goals.svelte b/apps/dashboard/src/lib/features/scrybe/my-goals.svelte
 new file mode 100644
-index 0000000..3673d3b
+index 00000000..3673d3bc
 --- /dev/null
 +++ b/apps/dashboard/src/lib/features/scrybe/my-goals.svelte
 @@ -0,0 +1,598 @@
@@ -1120,7 +1120,7 @@ index 0000000..3673d3b
 +  {/if}
 +</div>
 diff --git a/apps/dashboard/src/lib/features/scrybe/ui/choice-cards.svelte b/apps/dashboard/src/lib/features/scrybe/ui/choice-cards.svelte
-index 33eed29..374c7e0 100644
+index 33eed295..374c7e0c 100644
 --- a/apps/dashboard/src/lib/features/scrybe/ui/choice-cards.svelte
 +++ b/apps/dashboard/src/lib/features/scrybe/ui/choice-cards.svelte
 @@ -1,11 +1,14 @@
@@ -1141,7 +1141,7 @@ index 33eed29..374c7e0 100644
  </script>
  
 diff --git a/apps/dashboard/src/lib/features/ui/navigation/lms-navigation.ts b/apps/dashboard/src/lib/features/ui/navigation/lms-navigation.ts
-index fb7d039..d70276d 100644
+index fb7d0391..d70276d1 100644
 --- a/apps/dashboard/src/lib/features/ui/navigation/lms-navigation.ts
 +++ b/apps/dashboard/src/lib/features/ui/navigation/lms-navigation.ts
 @@ -9,7 +9,8 @@ import {
@@ -1174,10 +1174,10 @@ index fb7d039..d70276d 100644
      icon: LMS_DESTINATION_ICONS.settings,
      useHashUrl: true,
 diff --git a/apps/dashboard/src/lib/utils/translations/en.json b/apps/dashboard/src/lib/utils/translations/en.json
-index 2601efb..e322c00 100644
+index 1a92ad9f..e89626aa 100644
 --- a/apps/dashboard/src/lib/utils/translations/en.json
 +++ b/apps/dashboard/src/lib/utils/translations/en.json
-@@ -5133,7 +5133,8 @@
+@@ -6188,7 +6188,8 @@
      "cohorts": "Cohorts",
      "directory": "Directory",
      "credit": "Credit Journey",
@@ -1189,7 +1189,7 @@ index 2601efb..e322c00 100644
      "view_landing_page": "Home"
 diff --git a/apps/dashboard/src/routes/(app)/lms/goals/+page.svelte b/apps/dashboard/src/routes/(app)/lms/goals/+page.svelte
 new file mode 100644
-index 0000000..38055c5
+index 00000000..38055c5f
 --- /dev/null
 +++ b/apps/dashboard/src/routes/(app)/lms/goals/+page.svelte
 @@ -0,0 +1,22 @@
@@ -1216,7 +1216,7 @@ index 0000000..38055c5
 +  </Page.Body>
 +</Page.Root>
 diff --git a/packages/utils/src/lms/lms-destinations.ts b/packages/utils/src/lms/lms-destinations.ts
-index e8a7349..c6bfcd1 100644
+index e8a73494..c6bfcd10 100644
 --- a/packages/utils/src/lms/lms-destinations.ts
 +++ b/packages/utils/src/lms/lms-destinations.ts
 @@ -11,6 +11,7 @@ export const LMS_DESTINATION_KEYS = [
