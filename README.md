@@ -6,7 +6,7 @@ The idea came from my own life. I came home from incarceration with a 495 credit
 
 ![Scrybe Academy home](screenshots/05-after-scrybe-academy-home.jpg)
 
-## What I built (15 patches)
+## What I built (16 patches)
 
 | Feature | What it does |
 |---|---|
@@ -20,7 +20,7 @@ The idea came from my own life. I came home from incarceration with a 495 credit
 | **Impact dashboard** | People reached, enrollments, completion rate, certificates and credit outcomes |
 | **AAN Directory** | Members and partner organizations of the Advocacy and Access Network |
 | **Wix intake and Wix Sync** | Website sign-ups enroll people; academy activity flows back to Wix automations |
-| **Inkra link** | When someone finishes a course, a signed event tells [Inkra](https://github.com/2ndChanceAI/inkra-showcase) to mark the matching program enrollment completed, so it counts in funder reports. Only the email, course and an event id are sent |
+| **Inkra link** | Sends each participant's results to their case record in [Inkra](https://github.com/2ndChanceAI/inkra-showcase) over signed requests: course completions, lessons, exercise scores, attendance, certificates, credit milestones and goal progress. Credit data follows the participant's choice, or the program's when a grant requires it (participants see a notice). Credit notes and dollar amounts are never sent |
 
 ## Screenshots
 
@@ -50,7 +50,7 @@ More in [screenshots/](screenshots/). All names and numbers shown are test data.
 ## Privacy and security
 
 - The Dispute Helper never stores names, addresses, SSNs or full account numbers. Fields that contain them are blocked in the browser and on the server.
-- Participants choose who sees their credit information, and nothing is shared until they choose.
+- Participants choose who sees their credit information, and nothing is shared until they choose. The one exception is a program whose grant requires sharing credit progress with case records; participants in that program see a notice saying so on their privacy choice.
 - A pre-launch security review (Semgrep, Gitleaks, ZAP and a hand review) found six issues in my code, all fixed in patch 0007. See [SECURITY-REVIEW.md](SECURITY-REVIEW.md).
 
 ## Status
