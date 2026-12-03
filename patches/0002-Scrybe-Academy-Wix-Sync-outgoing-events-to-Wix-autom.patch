@@ -1,7 +1,7 @@
 From 8bdcdaf5e924158a4a0ab601dce991f60f2fd73f Mon Sep 17 00:00:00 2001
 From: Scrybe Solutions <rj@scrybesolutions.com>
 Date: Sun, 8 Nov 2026 17:52:28 -0800
-Subject: [PATCH 02/19] Scrybe Academy: Wix Sync (outgoing events to Wix
+Subject: [PATCH 02/20] Scrybe Academy: Wix Sync (outgoing events to Wix
  automations)
 
 ---

@@ -1,7 +1,7 @@
 From 5480f7258ce25ac72e11d869d866448c0f12ee03 Mon Sep 17 00:00:00 2001
 From: Scrybe Solutions <dev@scrybesolutions.com>
 Date: Sun, 8 Nov 2026 19:42:30 -0800
-Subject: [PATCH 07/19] Scrybe: security fixes from pre-launch review
+Subject: [PATCH 07/20] Scrybe: security fixes from pre-launch review
 
 - Wix intake key: header or body only (never the URL, which was written to logs),
   constant-time compare, minimum length, checked before validation, no invite echo

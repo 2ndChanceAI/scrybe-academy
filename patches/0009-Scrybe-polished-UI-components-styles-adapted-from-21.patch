@@ -1,7 +1,7 @@
 From 6c6a60f2af860032dab98cbd51054e0930a5560c Mon Sep 17 00:00:00 2001
 From: Scrybe Solutions <dev@scrybesolutions.com>
 Date: Sun, 8 Nov 2026 20:18:50 -0800
-Subject: [PATCH 09/19] Scrybe: polished UI components (styles adapted from
+Subject: [PATCH 09/20] Scrybe: polished UI components (styles adapted from
  21st.dev)
 
 Our own Svelte builds in Scrybe colors, styled after 21st.dev community designs:

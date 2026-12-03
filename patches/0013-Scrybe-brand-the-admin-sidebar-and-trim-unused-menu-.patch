@@ -1,7 +1,7 @@
 From 0e674a3be29dfcea1ef5024716bd4a62df409820 Mon Sep 17 00:00:00 2001
 From: Scrybe Solutions <dev@scrybesolutions.com>
 Date: Mon, 9 Nov 2026 07:54:19 -0800
-Subject: [PATCH 13/19] Scrybe: brand the admin sidebar and trim unused menu
+Subject: [PATCH 13/20] Scrybe: brand the admin sidebar and trim unused menu
  items
 
 Header shows the academy's own logo and name instead of the ClassroomIO

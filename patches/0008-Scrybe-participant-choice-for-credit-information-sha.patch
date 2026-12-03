@@ -1,7 +1,7 @@
 From bf7066bb1558b2f75e3fe25a53c929ce708e429c Mon Sep 17 00:00:00 2001
 From: Scrybe Solutions <dev@scrybesolutions.com>
 Date: Sun, 8 Nov 2026 20:04:28 -0800
-Subject: [PATCH 08/19] Scrybe: participant choice for credit information
+Subject: [PATCH 08/20] Scrybe: participant choice for credit information
  sharing
 
 Each participant picks who sees their credit info (nothing pre-selected; private until saved):

@@ -1,7 +1,7 @@
 From ca7432e66216fe0f2ac1e7cb9e36e013873e2330 Mon Sep 17 00:00:00 2001
 From: Scrybe Solutions <dev@scrybesolutions.com>
 Date: Tue, 10 Nov 2026 07:32:31 -0800
-Subject: [PATCH 14/19] Scrybe: savings goals with monthly amounts on each
+Subject: [PATCH 14/20] Scrybe: savings goals with monthly amounts on each
  block
 
 - "My own goal" takes an optional total to save; it is split across the

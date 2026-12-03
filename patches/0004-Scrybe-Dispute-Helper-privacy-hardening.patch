@@ -1,7 +1,7 @@
 From 5616ea0e6da043a9a6befa4e1020a6845ed67b7b Mon Sep 17 00:00:00 2001
 From: Scrybe Solutions <dev@scrybesolutions.com>
 Date: Sun, 8 Nov 2026 18:27:58 -0800
-Subject: [PATCH 04/19] Scrybe: Dispute Helper privacy hardening
+Subject: [PATCH 04/20] Scrybe: Dispute Helper privacy hardening
 
 - Documents are read and covered in the browser; originals are never uploaded
 - Covered copy is scanned again (browser and server) before use or saving

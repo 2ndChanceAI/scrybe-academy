@@ -1,7 +1,7 @@
 From ab781e681db182b4ac3282e3bad18eb880fcf878 Mon Sep 17 00:00:00 2001
 From: Scrybe Solutions <dev@scrybesolutions.com>
 Date: Sun, 8 Nov 2026 18:06:02 -0800
-Subject: [PATCH 03/19] Scrybe: Dispute Helper (document redaction + dispute
+Subject: [PATCH 03/20] Scrybe: Dispute Helper (document redaction + dispute
  letters)
 
 Upload a photo or PDF, review auto-detected private info, add or remove

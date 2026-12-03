@@ -1,0 +1,982 @@
+From 72f188da2206e1a8aa23e6b1814ecf015b852c18 Mon Sep 17 00:00:00 2001
+From: Scrybe Solutions <dev@scrybesolutions.com>
+Date: Thu, 3 Dec 2026 00:16:18 -0800
+Subject: [PATCH 20/20] Scrybe: Inkra link follows the Dec 2 review decisions
+
+- Asks learners "Are you in a program that uses Inkra?" (learner home until answered, and on Credit
+  Journey). Only a yes, or an invite from their program, connects them; a yes sends person.joined.
+- Courses linked to an Inkra program are invite-only: self-join is refused.
+- Invites from Inkra carry the email only; the person adds their own name.
+- Results: linked and staff-assigned courses automatically; other courses only if the learner shares them.
+- Credit: the learner's choice, unless their Inkra program's grant requires sharing (per person, from
+  Inkra, replacing the Academy-wide INKRA_LINK_CREDIT). Stopping sharing sends credit.revoked.
+- One signed sync call replaces invites.pull.
+---
+ apps/api/src/routes/scrybe/index.ts           |  80 +++-
+ apps/api/src/routes/scrybe/inkra-link.ts      | 342 ++++++++++++------
+ apps/api/src/routes/scrybe/inkra-state.ts     |  88 +++++
+ apps/api/src/services/course/invite.ts        |  10 +
+ .../lib/features/scrybe/credit-tracker.svelte |  11 +-
+ .../features/scrybe/inkra-connection.svelte   | 108 ++++++
+ .../src/routes/(app)/lms/+page.svelte         |   2 +
+ 7 files changed, 517 insertions(+), 124 deletions(-)
+ create mode 100644 apps/api/src/routes/scrybe/inkra-state.ts
+ create mode 100644 apps/dashboard/src/lib/features/scrybe/inkra-connection.svelte
+
+diff --git a/apps/api/src/routes/scrybe/index.ts b/apps/api/src/routes/scrybe/index.ts
+index 15f99310..6c4f4849 100644
+--- a/apps/api/src/routes/scrybe/index.ts
++++ b/apps/api/src/routes/scrybe/index.ts
+@@ -9,7 +9,8 @@
+  *  GET  /scrybe/impact          Admin: funder-ready numbers for the whole academy
+  *  POST /scrybe/wix/:siteName/enroll   Wix "Send HTTP request" -> course invite email (x-scrybe-key header)
+  *  /scrybe/wix-sync               Admin: outgoing events to a Wix automation (see wix-sync.ts)
+- *  (no route)                     Inkra link: signed course.completed events to Inkra (see inkra-link.ts)
++ *  GET/PUT /scrybe/inkra          Your answer to "Are you in a program that uses Inkra?" and which other courses you share
++ *  (background)                   Inkra link: signed events to Inkra (see inkra-link.ts)
+  *  /scrybe/disputes                Dispute Helper letter records, no PII (see disputes.ts)
+  *  /scrybe/goals                   My Goals: personal goals, sub-goals, check-ins (see goals.ts)
+  *  /scrybe/coaching                Coach assignments, encounter log, grant exports (see coaching.ts)
+@@ -30,6 +31,7 @@ import { createStudentInvite } from '@api/services/course/invite';
+ import { piiInText } from '@cio/utils/scrybe';
+ import { startWixSync, wixSyncRouter } from './wix-sync';
+ import { inkraLinkSettings, startInkraLink } from './inkra-link';
++import { creditRequiredFor, ensureInkraStateTables, loadInkraState } from './inkra-state';
+ import { disputesRouter } from './disputes';
+ import { goalsRouter } from './goals';
+ import { coachingRouter } from './coaching';
+@@ -178,13 +180,83 @@ export const scrybeRouter = new Hono()
+     );
+     return c.json({ success: true, data: row }, 201);
+   })
+-  // Whether this program sends credit progress and scores to case records in Inkra no matter what each
+-  // participant chose, because a grant requires it. Participants see this on their privacy choice.
++  // Whether this person's Inkra program sends their credit progress and scores to their case record no matter
++  // what they chose, because the program's grant requires it. They see this on their privacy choice.
+   .get('/credit/policy', authMiddleware, orgMemberMiddleware, async (c) => {
+     const orgId = c.req.header('cio-org-id')!;
++    const user = c.get('user') as { email?: string };
+     const link = inkraLinkSettings();
+-    return c.json({ success: true, data: { programShares: !!link && link.credit === 'program' && link.academyOrg === orgId } });
++    const programShares = !!link && link.academyOrg === orgId && (await creditRequiredFor(orgId, user.email));
++    return c.json({ success: true, data: { programShares } });
+   })
++  // Inkra connection: the learner's answer, and their courses with how each is shared.
++  .get('/inkra', authMiddleware, orgMemberMiddleware, async (c) => {
++    const orgId = c.req.header('cio-org-id')!;
++    const user = c.get('user') as { id: string; email?: string };
++    const link = inkraLinkSettings();
++    if (!link || link.academyOrg !== orgId) return c.json({ success: true, data: { available: false } });
++    await ensureInkraStateTables();
++    const state = await loadInkraState(orgId);
++    const email = String(user.email ?? '')
++      .trim()
++      .toLowerCase();
++    const [answer] = rows<{ connected: boolean }>(
++      await db.execute(
++        sql`select connected from scrybe_inkra_connection where organization_id = ${orgId} and profile_id = ${user.id}`
++      )
++    );
++    const invited = state.assigned.some((a) => a.email === email);
++    const courses = rows<{ id: string; title: string; slug: string | null; shared: boolean }>(
++      await db.execute(sql`
++        select c.id, c.title, c.slug,
++               exists (select 1 from scrybe_inkra_course_share s where s.organization_id = ${orgId} and s.profile_id = ${user.id} and s.course_id = c.id) as shared
++        from groupmember gm join course c on c.group_id = gm.group_id join "group" g on g.id = c.group_id
++        where gm.profile_id = ${user.id} and g.organization_id = ${orgId} and gm.role_id = 3
++        order by c.title`)
++    ).map((r) => {
++      const slug = (r.slug ?? '').toLowerCase();
++      const auto =
++        state.linkedCourses.includes(slug) || state.assigned.some((a) => a.email === email && a.courseSlug === slug);
++      return { id: r.id, title: r.title, how: auto ? 'auto' : r.shared ? 'shared' : 'private' };
++    });
++    return c.json({
++      success: true,
++      data: {
++        available: true,
++        answered: answer !== undefined || invited,
++        connected: answer?.connected ?? invited,
++        courses
++      }
++    });
++  })
++  .put(
++    '/inkra',
++    authMiddleware,
++    orgMemberMiddleware,
++    valid(z.object({ connected: z.boolean(), shareCourses: z.array(z.string().uuid()).max(200).optional() })),
++    async (c) => {
++      const orgId = c.req.header('cio-org-id')!;
++      const user = c.get('user') as { id: string };
++      const b = c.req.valid('json');
++      await ensureInkraStateTables();
++      await db.execute(sql`
++        insert into scrybe_inkra_connection (organization_id, profile_id, connected) values (${orgId}, ${user.id}, ${b.connected})
++        on conflict (organization_id, profile_id) do update set connected = excluded.connected, answered_at = now()`);
++      if (b.shareCourses) {
++        await db.execute(
++          sql`delete from scrybe_inkra_course_share where organization_id = ${orgId} and profile_id = ${user.id}`
++        );
++        // Only courses this learner is in.
++        for (const id of b.connected ? b.shareCourses : [])
++          await db.execute(sql`
++            insert into scrybe_inkra_course_share (organization_id, profile_id, course_id)
++            select ${orgId}, ${user.id}, c.id from course c join groupmember gm on gm.group_id = c.group_id
++            where c.id = ${id} and gm.profile_id = ${user.id}
++            on conflict do nothing`);
++      }
++      return c.json({ success: true, data: { connected: b.connected } });
++    }
++  )
+   .get('/credit/consent', authMiddleware, orgMemberMiddleware, async (c) => {
+     await ensureTables();
+     const orgId = c.req.header('cio-org-id')!;
+diff --git a/apps/api/src/routes/scrybe/inkra-link.ts b/apps/api/src/routes/scrybe/inkra-link.ts
+index 24b552c9..dd34ddc8 100644
+--- a/apps/api/src/routes/scrybe/inkra-link.ts
++++ b/apps/api/src/routes/scrybe/inkra-link.ts
+@@ -1,23 +1,24 @@
+ /**
+- * Scrybe Inkra link: sends each participant's results to Inkra, where they land on the matching client record.
++ * Scrybe Inkra link: sends participants' results to their case record in Inkra (rules decided by RJ, Dec 2, 2026).
+  * Inkra side: academy-webhook function and migration 0020 (docs/academy-link.md in the Inkra repo).
+  *
+- * What is sent:
+- *   course.enrolled    puts the person on the linked Inkra program's roster
+- *   course.completed   marks the matching Inkra program enrollment completed
+- *   outcome            lesson finished, graded exercise score, live-session attendance, certificate,
+- *                      credit milestone, goal progress (on the client record in Inkra)
+- *
+- * A person with no Inkra client yet is created there as Pending, but only for courses linked to an Inkra program.
++ * Who is sent: only learners who confirmed their email AND either said yes to "Are you in a program that uses
++ * Inkra?" (asked after sign-up, changeable on Credit Journey) or were invited by their Inkra program.
+  *
+- * What comes back: clients Inkra staff put on a linked program get an invite to that course here
+- * (invites.pull, then invites.sent to confirm). People already in the course are not invited again.
++ * What is sent:
++ *   person.joined      a learner said yes; a new person waits in Inkra as Pending for staff approval
++ *   course.enrolled    / course.completed for courses linked to an Inkra program
++ *   outcome            lessons, exercise scores, attendance, certificates: automatically for linked courses and
++ *                      courses Inkra staff assigned; for other courses only if the learner chose to share them.
++ *                      Credit milestones and goal progress follow the learner's credit choice, unless their
++ *                      Inkra program's grant requires sharing (they see a notice). Goal titles, credit notes and
++ *                      dollar amounts are never sent.
++ *   credit.revoked     the learner stopped sharing credit information; Inkra removes what was sent unless their
++ *                      program requires it
+  *
+- * Credit milestones and goals follow INKRA_LINK_CREDIT:
+- *   participant (default)  only for people who chose to share; scores only if they chose "progress and scores"
+- *   program                always, with scores, because the program's grant requires it. Participants see a
+- *                          notice on their privacy choice saying so (GET /scrybe/credit/policy).
+- * Credit notes and dollar amounts are never sent.
++ * What comes back ("sync"): invites Inkra staff sent with the client's agreement (email and course only), the
++ * linked courses (invite-only here), which courses were assigned to whom, and who is in a program whose grant
++ * requires credit sharing.
+  *
+  * Off unless all four settings are present:
+  *   INKRA_LINK_URL          https://<project>.supabase.co/functions/v1/academy-webhook
+@@ -26,20 +27,19 @@
+  *   INKRA_LINK_ACADEMY_ORG  the Scrybe Academy organization whose courses count
+  *
+  * Every request is signed: HMAC-SHA256 over "<unix seconds>.<body>" with the secret.
+- * Only completions after the link is first switched on are sent, so history is not replayed.
++ * Only activity after the link is first switched on is sent, so history is not replayed.
+  * Each event is sent once (tracked in scrybe_inkra_outbound) and retried up to 5 times.
+- * Each event carries the person's email so Inkra can match them to one client. Inkra does the matching.
+  */
+ import { createHmac } from 'node:crypto';
+ import { sql } from 'drizzle-orm';
+ import { db } from '@cio/db/drizzle';
+ import { createStudentInvite } from '@api/services/course/invite';
+ import { collectEvents, ensureSyncTables } from './wix-sync';
++import { ensureInkraStateTables, loadInkraState, saveInkraState, type InkraState } from './inkra-state';
+ 
+ const rows = <T>(r: unknown) => ((r as { rows?: T[] }).rows ?? (r as T[])) as T[];
+ 
+-type CreditMode = 'participant' | 'program';
+-type LinkSettings = { url: string; inkraOrg: string; secret: string; academyOrg: string; credit: CreditMode };
++type LinkSettings = { url: string; inkraOrg: string; secret: string; academyOrg: string };
+ 
+ export function inkraLinkSettings(env: NodeJS.ProcessEnv = process.env): LinkSettings | null {
+   const url = env.INKRA_LINK_URL ?? '';
+@@ -47,12 +47,7 @@ export function inkraLinkSettings(env: NodeJS.ProcessEnv = process.env): LinkSet
+   const secret = env.INKRA_LINK_SECRET ?? '';
+   const academyOrg = env.INKRA_LINK_ACADEMY_ORG ?? '';
+   if (!url.startsWith('https://') || !inkraOrg || secret.length < 48 || !academyOrg) return null;
+-  return { url, inkraOrg, secret, academyOrg, credit: creditMode(env) };
+-}
+-
+-/** Whether this program shares credit progress with Inkra regardless of each participant's choice. */
+-export function creditMode(env: NodeJS.ProcessEnv = process.env): CreditMode {
+-  return env.INKRA_LINK_CREDIT === 'program' ? 'program' : 'participant';
++  return { url, inkraOrg, secret, academyOrg };
+ }
+ 
+ /** Headers Inkra's academy-webhook checks. Exported for tests. */
+@@ -72,6 +67,7 @@ let tablesReady: Promise<void> | null = null;
+ function ensureLinkTables() {
+   tablesReady ??= (async () => {
+     await ensureSyncTables();
++    await ensureInkraStateTables();
+     await db.execute(sql`
+       create table if not exists scrybe_inkra_link (
+         organization_id uuid primary key,
+@@ -89,19 +85,31 @@ function ensureLinkTables() {
+         created_at timestamptz not null default now(),
+         sent_at timestamptz
+       )`);
++    // Last credit sharing state sent per person, to notice when they stop sharing. The epoch makes events
++    // after a re-share new, so they are sent again.
++    await db.execute(sql`
++      create table if not exists scrybe_inkra_credit_state (
++        organization_id uuid not null,
++        profile_id uuid not null,
++        sharing boolean not null,
++        epoch int not null default 0,
++        primary key (organization_id, profile_id)
++      )`);
+   })();
+   return tablesReady;
+ }
+ 
++type Kind = 'lesson' | 'exercise' | 'attendance' | 'certificate' | 'credit_milestone' | 'goal';
+ type Outcome = {
+   event_key: string;
++  /** Who and which course, for deciding whether to send. Not sent. */
++  profileId: string;
++  courseId: string | null;
+   payload: {
+     event: 'outcome';
+     eventKey: string;
+     email: string;
+-    firstName: string | null;
+-    lastName: string | null;
+-    kind: 'lesson' | 'exercise' | 'attendance' | 'certificate' | 'credit_milestone' | 'goal';
++    kind: Kind;
+     sourceKey: string;
+     courseSlug: string | null;
+     courseTitle: string | null;
+@@ -117,6 +125,10 @@ type Outcome = {
+ const n = (v: unknown) => (v == null || v === '' || Number.isNaN(Number(v)) ? null : Number(v));
+ const s = (v: unknown) => (v == null || v === '' ? null : String(v));
+ const iso = (v: unknown) => new Date(String(v)).toISOString();
++const lower = (v: unknown) =>
++  String(v ?? '')
++    .trim()
++    .toLowerCase();
+ const nameParts = (full: unknown) => {
+   const [first, ...rest] = String(full ?? '')
+     .trim()
+@@ -124,20 +136,16 @@ const nameParts = (full: unknown) => {
+   return { firstName: first || null, lastName: rest.join(' ') || null };
+ };
+ 
+-function outcome(
+-  kind: Outcome['payload']['kind'],
+-  version: string,
+-  r: Record<string, unknown>,
+-  extra: Partial<Outcome['payload']>
+-): Outcome {
++function outcome(kind: Kind, version: string, r: Record<string, unknown>, extra: Partial<Outcome['payload']>): Outcome {
+   const eventKey = `outcome:${kind}:${r.id}:${version}`.slice(0, 120);
+   return {
+     event_key: eventKey,
++    profileId: String(r.profile_id),
++    courseId: r.course_id ? String(r.course_id) : null,
+     payload: {
+       event: 'outcome',
+       eventKey,
+       email: String(r.email ?? ''),
+-      ...nameParts(r.fullname),
+       kind,
+       sourceKey: `${kind}:${r.id}`,
+       courseSlug: s(r.course_slug),
+@@ -153,14 +161,15 @@ function outcome(
+   };
+ }
+ 
+-/** Results recorded after the link was switched on. Each changed value gets a new event key, so it is sent again. */
+-export async function collectOutcomes(orgId: string, since: string, credit: CreditMode): Promise<Outcome[]> {
++/** Course results recorded after the link was switched on. Each changed value gets a new event key. */
++export async function collectCourseOutcomes(orgId: string, since: string): Promise<Outcome[]> {
+   const out: Outcome[] = [];
+   const courseScope = sql`join "group" g on g.id = c.group_id and g.organization_id = ${orgId}`;
+ 
+   const lessons = rows<Record<string, unknown>>(
+     await db.execute(sql`
+-      select lc.id, coalesce(lc.updated_at, lc.created_at) as at, p.email, p.fullname, c.slug as course_slug, c.title as course_title, l.title as item_title
++      select lc.id, coalesce(lc.updated_at, lc.created_at) as at, p.id as profile_id, p.email, c.id as course_id,
++             c.slug as course_slug, c.title as course_title, l.title as item_title
+       from lesson_completion lc
+       join lesson l on l.id = lc.lesson_id
+       join course c on c.id = l.course_id ${courseScope}
+@@ -171,8 +180,9 @@ export async function collectOutcomes(orgId: string, since: string, credit: Cred
+ 
+   const exercises = rows<Record<string, unknown>>(
+     await db.execute(sql`
+-      select sb.id, sb.updated_at as at, p.email, p.fullname, c.slug as course_slug, c.title as course_title, e.title as item_title,
+-             sb.total as score, (select sum(q.points) from question q where q.exercise_id = e.id) as max_score
++      select sb.id, sb.updated_at as at, p.id as profile_id, p.email, c.id as course_id, c.slug as course_slug,
++             c.title as course_title, e.title as item_title, sb.total as score,
++             (select sum(q.points) from question q where q.exercise_id = e.id) as max_score
+       from submission sb
+       join exercise e on e.id = sb.exercise_id
+       join course c on c.id = sb.course_id ${courseScope}
+@@ -187,8 +197,8 @@ export async function collectOutcomes(orgId: string, since: string, credit: Cred
+ 
+   const attendance = rows<Record<string, unknown>>(
+     await db.execute(sql`
+-      select ga.id, coalesce(ga.updated_at, ga.created_at) as at, p.email, p.fullname, c.slug as course_slug, c.title as course_title,
+-             l.title as item_title, ga.is_present
++      select ga.id, coalesce(ga.updated_at, ga.created_at) as at, p.id as profile_id, p.email, c.id as course_id,
++             c.slug as course_slug, c.title as course_title, l.title as item_title, ga.is_present
+       from group_attendance ga
+       join course c on c.id = ga.course_id ${courseScope}
+       join groupmember gm on gm.id = ga.student_id
+@@ -201,7 +211,8 @@ export async function collectOutcomes(orgId: string, since: string, credit: Cred
+ 
+   const certificates = rows<Record<string, unknown>>(
+     await db.execute(sql`
+-      select ci.id, ci.issued_at as at, p.email, p.fullname, c.slug as course_slug, c.title as course_title, c.title as item_title, ci.status
++      select ci.id, ci.issued_at as at, p.id as profile_id, p.email, c.id as course_id, c.slug as course_slug,
++             c.title as course_title, c.title as item_title, ci.status
+       from course_certificate_issue ci
+       join course c on c.id = ci.course_id ${courseScope}
+       join profile p on p.id = ci.profile_id
+@@ -209,109 +220,199 @@ export async function collectOutcomes(orgId: string, since: string, credit: Cred
+   );
+   for (const r of certificates)
+     out.push(outcome('certificate', String(r.status ?? 'issued'), r, { status: s(r.status) ?? 'issued' }));
++  return out.filter((o) => o.payload.email);
++}
+ 
+-  // Credit: participant choice unless the program shares it because a grant requires it.
+-  const share =
+-    credit === 'program'
+-      ? sql`'full'`
+-      : sql`coalesce((select cs.share from scrybe_credit_consent cs where cs.organization_id = ${orgId} and cs.profile_id = p.id), 'none')`;
++/**
++ * Credit milestones and goals for one person. share: 'progress' sends steps without scores, 'full' with scores.
++ * epoch is added to event keys so a re-share after stopping sends everything again.
++ */
++async function collectCredit(
++  orgId: string,
++  since: string,
++  profileId: string,
++  share: 'progress' | 'full',
++  epoch: number
++) {
++  const out: Outcome[] = [];
+   const credits = rows<Record<string, unknown>>(
+     await db.execute(sql`
+-      select m.id, m.created_at as at, p.email, m.kind as item_title, m.score, ${share} as share
++      select m.id, m.created_at as at, p.id as profile_id, p.email, m.kind as item_title, m.score
+       from scrybe_credit_milestone m join profile p on p.id = m.profile_id
+-      where m.organization_id = ${orgId} and m.created_at > ${since}`)
++      where m.organization_id = ${orgId} and m.profile_id = ${profileId} and m.created_at > ${since}`)
+   );
+   for (const r of credits) {
+-    if (r.share !== 'progress' && r.share !== 'full') continue;
+-    const score = r.share === 'full' ? n(r.score) : null;
+-    out.push(outcome('credit_milestone', `${r.share}:${score}`, r, { score, status: 'logged' }));
++    const score = share === 'full' ? n(r.score) : null;
++    out.push(outcome('credit_milestone', `e${epoch}:${share}:${score}`, r, { score, status: 'logged' }));
+   }
+-
+   const goals = rows<Record<string, unknown>>(
+     await db.execute(sql`
+       select gl.id, greatest(gl.created_at, gl.completed_at, (select max(k.created_at) from scrybe_goal_checkin k where k.goal_id = gl.id)) as at,
+-             p.email,
++             p.id as profile_id, p.email,
+              -- The participant's own goal title can hold amounts or private details, so only the goal type is sent.
+              case gl.kind when 'card' then 'Secured card goal' when 'loan' then 'Loan payoff goal' else 'Personal goal' end as item_title,
+              gl.status,
+              (select count(*)::int from scrybe_goal_checkin k where k.goal_id = gl.id and k.on_time) as on_time,
+-             (select count(*)::int from scrybe_goal_checkin k where k.goal_id = gl.id) as checkins,
+-             ${share} as share
++             (select count(*)::int from scrybe_goal_checkin k where k.goal_id = gl.id) as checkins
+       from scrybe_goal gl join profile p on p.id = gl.profile_id
+-      where gl.organization_id = ${orgId}
++      where gl.organization_id = ${orgId} and gl.profile_id = ${profileId}
+         and greatest(gl.created_at, gl.completed_at, (select max(k.created_at) from scrybe_goal_checkin k where k.goal_id = gl.id)) > ${since}`)
+   );
+-  for (const r of goals) {
+-    if (r.share !== 'progress' && r.share !== 'full') continue;
++  for (const r of goals)
+     out.push(
+-      outcome('goal', `${r.status}:${r.on_time}/${r.checkins}`, r, {
++      outcome('goal', `e${epoch}:${r.status}:${r.on_time}/${r.checkins}`, r, {
+         status: s(r.status),
+         score: n(r.on_time),
+         maxScore: n(r.checkins)
+       })
+     );
++  return out;
++}
++
++type Person = { profileId: string; email: string; fullname: string | null; joined: boolean };
++
++/** Learners who may be sent: confirmed email, and said yes or were invited by their Inkra program. */
++async function connectedPeople(orgId: string, state: InkraState): Promise<Map<string, Person>> {
++  const invited = new Set(state.assigned.map((a) => lower(a.email)));
++  const list = rows<{ id: string; email: string; fullname: string | null; joined: boolean | null }>(
++    await db.execute(sql`
++      select p.id, p.email, p.fullname, ic.connected as joined
++      from organizationmember m join profile p on p.id = m.profile_id
++      left join scrybe_inkra_connection ic on ic.organization_id = m.organization_id and ic.profile_id = p.id
++      where m.organization_id = ${orgId} and p.is_email_verified and p.email is not null`)
++  );
++  const out = new Map<string, Person>();
++  for (const r of list) {
++    const email = lower(r.email);
++    if (r.joined === true || (r.joined !== false && invited.has(email)))
++      out.set(r.id, { profileId: r.id, email, fullname: r.fullname, joined: r.joined === true });
+   }
++  return out;
++}
+ 
+-  return out.filter((o) => o.payload.email);
++async function queue(orgId: string, eventKey: string, payload: unknown) {
++  await db.execute(sql`
++    insert into scrybe_inkra_outbound (organization_id, event_key, payload)
++    values (${orgId}, ${eventKey}, ${JSON.stringify(payload)}::jsonb)
++    on conflict (event_key) do nothing`);
+ }
+ 
+-/** One pass: queue new completions and results, then send anything unsent. */
++/** One pass: sync with Inkra, queue what may be sent under the rules above, then send anything unsent. */
+ export async function runInkraLink(settings = inkraLinkSettings()) {
+   if (!settings) return;
+   await ensureLinkTables();
+-  await db.execute(sql`
+-    insert into scrybe_inkra_link (organization_id) values (${settings.academyOrg})
+-    on conflict (organization_id) do nothing`);
++  const org = settings.academyOrg;
++  await db.execute(
++    sql`insert into scrybe_inkra_link (organization_id) values (${org}) on conflict (organization_id) do nothing`
++  );
+   const [link] = rows<{ enabled_at: string }>(
+-    await db.execute(sql`select enabled_at from scrybe_inkra_link where organization_id = ${settings.academyOrg}`)
++    await db.execute(sql`select enabled_at from scrybe_inkra_link where organization_id = ${org}`)
+   );
+ 
+-  // Only people who confirmed their email are sent. Otherwise anyone could sign up with a client's email
+-  // and put results on that client's record in Inkra.
+-  const verified = new Set(
+-    rows<{ email: string }>(
+-      await db.execute(sql`select lower(email) as email from profile where is_email_verified and email is not null`)
+-    ).map((r) => r.email)
++  await syncWithInkra(settings);
++  const state = await loadInkraState(org);
++  const people = await connectedPeople(org, state);
++  const linked = new Set(state.linkedCourses);
++  const assigned = new Set(state.assigned.map((a) => `${lower(a.email)} ${a.courseSlug}`));
++  const required = new Set(state.creditRequired.map(lower));
++  const chosen = new Set(
++    rows<{ profile_id: string; course_id: string }>(
++      await db.execute(sql`select profile_id, course_id from scrybe_inkra_course_share where organization_id = ${org}`)
++    ).map((r) => `${r.profile_id} ${r.course_id}`)
+   );
+-  const isVerified = (email: unknown) =>
+-    verified.has(
+-      String(email ?? '')
+-        .trim()
+-        .toLowerCase()
+-    );
+ 
+-  for (const e of await collectEvents(settings.academyOrg, link.enabled_at)) {
++  // People who said yes: Inkra connects them, or creates them as Pending for staff approval.
++  for (const p of people.values())
++    if (p.joined)
++      await queue(org, `joined:${p.profileId}`, {
++        event: 'person.joined',
++        eventKey: `joined:${p.profileId}`,
++        email: p.email,
++        ...nameParts(p.fullname)
++      });
++
++  // Course joins and completions, linked courses only.
++  for (const e of await collectEvents(org, link.enabled_at)) {
+     if (e.event !== 'course.completed' && e.event !== 'course.enrolled') continue;
+-    if (!isVerified(e.payload.email)) continue;
+-    const payload = {
++    const email = lower(e.payload.email);
++    if (![...people.values()].some((p) => p.email === email) || !linked.has(lower(e.payload.courseSlug))) continue;
++    await queue(org, e.event_key, {
+       event: e.event,
+       eventKey: e.event_key,
+-      email: e.payload.email,
+-      firstName: e.payload.firstName || null,
+-      lastName: e.payload.lastName || null,
++      email,
+       courseSlug: e.payload.courseSlug,
+       at: e.payload.at
+-    };
++    });
++  }
++
++  // Course results: linked and assigned courses automatically, others only if the learner chose to share them.
++  for (const o of await collectCourseOutcomes(org, link.enabled_at)) {
++    const p = people.get(o.profileId);
++    if (!p) continue;
++    const slug = lower(o.payload.courseSlug);
++    const ok =
++      linked.has(slug) ||
++      assigned.has(`${p.email} ${slug}`) ||
++      (o.courseId !== null && chosen.has(`${p.profileId} ${o.courseId}`));
++    if (ok) await queue(org, o.event_key, { ...o.payload, email: p.email });
++  }
++
++  // Credit: the learner's choice, unless their program's grant requires sharing.
++  const consent = new Map(
++    rows<{ profile_id: string; share: string }>(
++      await db.execute(sql`select profile_id, share from scrybe_credit_consent where organization_id = ${org}`)
++    ).map((r) => [r.profile_id, r.share])
++  );
++  for (const p of people.values()) {
++    const choice = consent.get(p.profileId) ?? 'none';
++    const share: 'none' | 'progress' | 'full' = required.has(p.email)
++      ? 'full'
++      : choice === 'progress' || choice === 'full'
++        ? choice
++        : 'none';
++    const [prev] = rows<{ sharing: boolean; epoch: number }>(
++      await db.execute(
++        sql`select sharing, epoch from scrybe_inkra_credit_state where organization_id = ${org} and profile_id = ${p.profileId}`
++      )
++    );
++    let epoch = prev?.epoch ?? 0;
++    if (share === 'none') {
++      if (prev?.sharing) {
++        epoch += 1;
++        const key = `revoked:${p.profileId}:${epoch}`;
++        await queue(org, key, { event: 'credit.revoked', eventKey: key, email: p.email });
++      }
++    } else {
++      for (const o of await collectCredit(org, link.enabled_at, p.profileId, share, epoch))
++        await queue(org, o.event_key, { ...o.payload, email: p.email });
++    }
+     await db.execute(sql`
+-      insert into scrybe_inkra_outbound (organization_id, event_key, payload)
+-      values (${settings.academyOrg}, ${e.event_key}, ${JSON.stringify(payload)}::jsonb)
+-      on conflict (event_key) do nothing`);
++      insert into scrybe_inkra_credit_state (organization_id, profile_id, sharing, epoch)
++      values (${org}, ${p.profileId}, ${share !== 'none'}, ${epoch})
++      on conflict (organization_id, profile_id) do update set sharing = excluded.sharing, epoch = excluded.epoch`);
+   }
+-  for (const o of await collectOutcomes(settings.academyOrg, link.enabled_at, settings.credit)) {
+-    if (!isVerified(o.payload.email)) continue;
++
++  // Someone who was sharing and is no longer connected (for example, answered no later): stop and remove.
++  const stillSharing = rows<{ profile_id: string; epoch: number; email: string }>(
+     await db.execute(sql`
+-      insert into scrybe_inkra_outbound (organization_id, event_key, payload)
+-      values (${settings.academyOrg}, ${o.event_key}, ${JSON.stringify(o.payload)}::jsonb)
+-      on conflict (event_key) do nothing`);
++      select cs.profile_id, cs.epoch, lower(p.email) as email from scrybe_inkra_credit_state cs join profile p on p.id = cs.profile_id
++      where cs.organization_id = ${org} and cs.sharing`)
++  ).filter((r) => !people.has(r.profile_id));
++  for (const r of stillSharing) {
++    const key = `revoked:${r.profile_id}:${r.epoch + 1}`;
++    await queue(org, key, { event: 'credit.revoked', eventKey: key, email: r.email });
++    await db.execute(
++      sql`update scrybe_inkra_credit_state set sharing = false, epoch = epoch + 1 where organization_id = ${org} and profile_id = ${r.profile_id}`
++    );
+   }
+ 
+-  const queue = rows<{ id: string; payload: unknown }>(
++  const pending = rows<{ id: string; payload: unknown }>(
+     await db.execute(sql`
+       select id, payload from scrybe_inkra_outbound
+-      where organization_id = ${settings.academyOrg} and sent_at is null and attempts < 5
++      where organization_id = ${org} and sent_at is null and attempts < 5
+       order by created_at limit 200`)
+   );
+-  for (const q of queue) {
++  for (const q of pending) {
+     const { status, error } = await postInkra(settings, q.payload);
+     const ok = status >= 200 && status < 300;
+     await db.execute(sql`
+@@ -336,32 +437,45 @@ async function postInkra(settings: LinkSettings, payload: unknown) {
+   }
+ }
+ 
+-type Invite = { id: string; email: string; first_name: string | null; last_name: string | null; course_slug: string };
++type Invite = { id: string; email: string; courseSlug: string };
+ 
+-/** Inkra to Scrybe Academy: invite clients that Inkra staff put on a linked program. */
+-export async function pullInkraInvites(settings = inkraLinkSettings()) {
++/**
++ * Asks Inkra for its current state, saves it, and sends the course invites Inkra staff made with the client's
++ * agreement. Only the email is known here; the person adds their own name when they accept.
++ */
++export async function syncWithInkra(settings = inkraLinkSettings()) {
+   if (!settings) return;
+-  const pulled = await postInkra(settings, { event: 'invites.pull' });
++  const pulled = await postInkra(settings, { event: 'sync' });
+   if (pulled.status !== 200) return;
+-  let invites: Invite[] = [];
++  let data: Partial<InkraState> & { invites?: Invite[] } = {};
+   try {
+-    invites = (JSON.parse(pulled.text) as { invites?: Invite[] }).invites ?? [];
++    data = JSON.parse(pulled.text);
+   } catch {
+     return;
+   }
++  const strings = (v: unknown) =>
++    Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').map(lower) : [];
++  await saveInkraState(settings.academyOrg, {
++    linkedCourses: strings(data.linkedCourses),
++    assigned: Array.isArray(data.assigned)
++      ? data.assigned
++          .filter((a) => a && typeof a.email === 'string' && typeof a.courseSlug === 'string')
++          .map((a) => ({ email: lower(a.email), courseSlug: lower(a.courseSlug) }))
++      : [],
++    creditRequired: strings(data.creditRequired)
++  });
++
+   const done: string[] = [];
+-  for (const inv of invites) {
+-    const email = String(inv.email ?? '')
+-      .trim()
+-      .toLowerCase();
+-    if (!email) continue;
++  for (const inv of data.invites ?? []) {
++    const email = lower(inv.email);
++    if (!email || typeof inv.courseSlug !== 'string') continue;
+     const [course] = rows<{ id: string; group_id: string; owner: string | null }>(
+       await db.execute(sql`
+         select c.id, c.group_id,
+           (select m.profile_id from organizationmember m where m.organization_id = g.organization_id and m.role_id = 1
+              order by m.created_at limit 1) as owner
+         from course c join "group" g on g.id = c.group_id
+-        where g.organization_id = ${settings.academyOrg} and c.slug = ${inv.course_slug}
++        where g.organization_id = ${settings.academyOrg} and c.slug = ${inv.courseSlug}
+         limit 1`)
+     );
+     if (!course?.owner) continue;
+@@ -380,7 +494,7 @@ export async function pullInkraInvites(settings = inkraLinkSettings()) {
+             allowedEmails: [email],
+             recipientEmails: [email],
+             sendEmail: true,
+-            metadata: { source: 'inkra', firstName: inv.first_name ?? '', lastName: inv.last_name ?? '' }
++            metadata: { source: 'inkra' }
+           } as never,
+           'public_api'
+         );
+@@ -397,11 +511,5 @@ export async function pullInkraInvites(settings = inkraLinkSettings()) {
+ let timer: ReturnType<typeof setInterval> | null = null;
+ export function startInkraLink(intervalMs = 60_000) {
+   if (timer || !inkraLinkSettings()) return;
+-  timer = setInterval(
+-    () =>
+-      runInkraLink()
+-        .then(() => pullInkraInvites())
+-        .catch((e) => console.error('[scrybe-inkra-link]', e)),
+-    intervalMs
+-  );
++  timer = setInterval(() => runInkraLink().catch((e) => console.error('[scrybe-inkra-link]', e)), intervalMs);
+ }
+diff --git a/apps/api/src/routes/scrybe/inkra-state.ts b/apps/api/src/routes/scrybe/inkra-state.ts
+new file mode 100644
+index 00000000..ec8fb0e6
+--- /dev/null
++++ b/apps/api/src/routes/scrybe/inkra-state.ts
+@@ -0,0 +1,88 @@
++/**
++ * What Inkra last told Scrybe Academy (saved by the Inkra link's sync), plus each learner's own answers.
++ * Kept apart from inkra-link.ts so course enrollment can check it without importing the invite code.
++ *
++ *   scrybe_inkra_state        per Academy org: linked course slugs, (email, course) pairs staff assigned,
++ *                             and emails of people in an Inkra program whose grant requires credit sharing
++ *   scrybe_inkra_connection   the learner's answer to "Are you in a program that uses Inkra?"
++ *   scrybe_inkra_course_share courses the learner chose to share with their case manager
++ */
++import { sql } from 'drizzle-orm';
++import { db } from '@cio/db/drizzle';
++
++const rows = <T>(r: unknown) => ((r as { rows?: T[] }).rows ?? (r as T[])) as T[];
++
++export type InkraState = {
++  linkedCourses: string[];
++  assigned: { email: string; courseSlug: string }[];
++  creditRequired: string[];
++};
++
++let ready: Promise<void> | null = null;
++export function ensureInkraStateTables() {
++  ready ??= (async () => {
++    await db.execute(sql`
++      create table if not exists scrybe_inkra_state (
++        organization_id uuid primary key,
++        linked_courses jsonb not null default '[]',
++        assigned jsonb not null default '[]',
++        credit_required jsonb not null default '[]',
++        updated_at timestamptz not null default now()
++      )`);
++    await db.execute(sql`
++      create table if not exists scrybe_inkra_connection (
++        organization_id uuid not null,
++        profile_id uuid not null,
++        connected boolean not null,
++        answered_at timestamptz not null default now(),
++        primary key (organization_id, profile_id)
++      )`);
++    await db.execute(sql`
++      create table if not exists scrybe_inkra_course_share (
++        organization_id uuid not null,
++        profile_id uuid not null,
++        course_id uuid not null,
++        created_at timestamptz not null default now(),
++        primary key (organization_id, profile_id, course_id)
++      )`);
++  })();
++  return ready;
++}
++
++export async function loadInkraState(orgId: string): Promise<InkraState> {
++  await ensureInkraStateTables();
++  const [r] = rows<{ linked_courses: string[]; assigned: InkraState['assigned']; credit_required: string[] }>(
++    await db.execute(
++      sql`select linked_courses, assigned, credit_required from scrybe_inkra_state where organization_id = ${orgId}`
++    )
++  );
++  return {
++    linkedCourses: r?.linked_courses ?? [],
++    assigned: r?.assigned ?? [],
++    creditRequired: r?.credit_required ?? []
++  };
++}
++
++export async function saveInkraState(orgId: string, s: InkraState) {
++  await ensureInkraStateTables();
++  await db.execute(sql`
++    insert into scrybe_inkra_state (organization_id, linked_courses, assigned, credit_required)
++    values (${orgId}, ${JSON.stringify(s.linkedCourses)}::jsonb, ${JSON.stringify(s.assigned)}::jsonb, ${JSON.stringify(s.creditRequired)}::jsonb)
++    on conflict (organization_id) do update set linked_courses = excluded.linked_courses, assigned = excluded.assigned,
++      credit_required = excluded.credit_required, updated_at = now()`);
++}
++
++/** Courses linked to an Inkra program are by invitation only. */
++export async function isInkraLinkedCourse(orgId: string, courseId: string): Promise<boolean> {
++  const s = await loadInkraState(orgId);
++  if (!s.linkedCourses.length) return false;
++  const [c] = rows<{ slug: string | null }>(await db.execute(sql`select slug from course where id = ${courseId}`));
++  return !!c?.slug && s.linkedCourses.includes(c.slug.toLowerCase());
++}
++
++/** Whether this person's Inkra program requires sharing credit progress for its grant. */
++export async function creditRequiredFor(orgId: string, email: string | null | undefined): Promise<boolean> {
++  if (!email) return false;
++  const s = await loadInkraState(orgId);
++  return s.creditRequired.includes(email.trim().toLowerCase());
++}
+diff --git a/apps/api/src/services/course/invite.ts b/apps/api/src/services/course/invite.ts
+index 267c6574..58c42f69 100644
+--- a/apps/api/src/services/course/invite.ts
++++ b/apps/api/src/services/course/invite.ts
+@@ -58,6 +58,7 @@ import { db, type DbOrTxClient } from '@cio/db/drizzle';
+ import { trackServerEvent, SERVER_EVENTS } from '@cio/tracking';
+ import type { TEventSource } from '@cio/core/services/posthog';
+ import { captureLearnerInvited, captureLearnersEnrolled } from '@api/services/product-events';
++import { isInkraLinkedCourse } from '@api/routes/scrybe/inkra-state';
+ 
+ /**
+  * Minimal org-url bundle threaded through invite/email paths so every URL
+@@ -1059,6 +1060,15 @@ export async function enrollInCourse(
+     throw new AppError('This course is not accepting new students', ErrorCodes.VALIDATION_ERROR, 400);
+   }
+ 
++  // Scrybe: courses linked to an Inkra program are by invitation from that program only.
++  if (await isInkraLinkedCourse(org.id, courseId)) {
++    throw new AppError(
++      'This course is by invitation from your program. Ask your case manager for an invite.',
++      ErrorCodes.FORBIDDEN,
++      403
++    );
++  }
++
+   if (isInternalEnrollmentOnly && !orgMemberId) {
+     throw new AppError(
+       'This organization only allows its members to enroll. Ask an admin for an invitation.',
+diff --git a/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte b/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
+index 31d66fb6..e219b832 100644
+--- a/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
++++ b/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
+@@ -7,6 +7,7 @@
+   import ProgressTracker from './ui/progress-tracker.svelte';
+   import ScoreTile from './ui/score-tile.svelte';
+   import ChoiceCards from './ui/choice-cards.svelte';
++  import InkraConnection from './inkra-connection.svelte';
+ 
+   interface Props {
+     adminView?: boolean;
+@@ -48,7 +49,9 @@
+   let programShares = $state(false);
+   async function loadConsent() {
+     consent = await scrybeApi<Consent | null>('/credit/consent');
+-    programShares = (await scrybeApi<{ programShares: boolean }>('/credit/policy').catch(() => ({ programShares: false }))).programShares;
++    programShares = (
++      await scrybeApi<{ programShares: boolean }>('/credit/policy').catch(() => ({ programShares: false }))
++    ).programShares;
+     if (consent) choice = { share: consent.share, inTotals: consent.inTotals };
+   }
+   async function saveConsent() {
+@@ -193,6 +196,8 @@
+       </Card.Content>
+     </Card.Root>
+   {:else}
++    <InkraConnection />
++
+     <Card.Root style={consent ? '' : 'border-color:var(--primary);box-shadow:0 0 0 1px var(--primary)'}>
+       <Card.Header>
+         <Card.Title>Your privacy choice</Card.Title>
+@@ -201,8 +206,8 @@
+         </Card.Description>
+         {#if programShares}
+           <p class="mt-2 rounded-md border p-3 text-sm" role="note">
+-            <b>This program shares your credit progress with your case manager.</b> Its grant requires that your credit
+-            steps, scores and goal progress go to your case record, whatever you choose below. Notes and dollar amounts
++            <b>Your program shares your credit progress with your case manager.</b> Its grant requires that your credit steps,
++            scores and goal progress go to your case record, whatever you choose below. Notes, goal titles and dollar amounts
+             are never shared. Your choice below still controls what coaches see here in the Academy.
+           </p>
+         {/if}
+diff --git a/apps/dashboard/src/lib/features/scrybe/inkra-connection.svelte b/apps/dashboard/src/lib/features/scrybe/inkra-connection.svelte
+new file mode 100644
+index 00000000..c93fc4f5
+--- /dev/null
++++ b/apps/dashboard/src/lib/features/scrybe/inkra-connection.svelte
+@@ -0,0 +1,108 @@
++<script lang="ts">
++  // "Are you in a program that uses Inkra?" Asked once after sign-up (compact on the learner home) and
++  // changeable on Credit Journey. Only a yes, or an invite from the learner's program, connects them.
++  import * as Card from '@cio/ui/base/card';
++  import { Button } from '@cio/ui/base/button';
++  import { scrybeApi } from './api';
++
++  interface Props {
++    /** Home: show only until answered. */
++    promptOnly?: boolean;
++  }
++  let { promptOnly = false }: Props = $props();
++
++  type Course = { id: string; title: string; how: 'auto' | 'shared' | 'private' };
++  type Connection = { available: boolean; answered?: boolean; connected?: boolean; courses?: Course[] };
++  let data: Connection | null = $state(null);
++  let shared: string[] = $state([]);
++  let msg = $state('');
++  let busy = $state(false);
++
++  async function load() {
++    data = await scrybeApi<Connection>('/inkra').catch(() => ({ available: false }));
++    shared = (data.courses ?? []).filter((c) => c.how === 'shared').map((c) => c.id);
++  }
++  $effect(() => {
++    load();
++  });
++
++  async function save(connected: boolean) {
++    busy = true;
++    msg = '';
++    try {
++      await scrybeApi('/inkra', {
++        method: 'PUT',
++        body: JSON.stringify({ connected, shareCourses: connected ? shared : [] })
++      });
++      await load();
++      msg = connected
++        ? 'Saved. Your case manager will get your results from the courses shown as shared.'
++        : 'Saved. Nothing is sent to a case management program.';
++    } catch (e) {
++      msg = (e as Error).message;
++    }
++    busy = false;
++  }
++  function toggle(id: string) {
++    shared = shared.includes(id) ? shared.filter((x) => x !== id) : [...shared, id];
++  }
++</script>
++
++{#if data?.available && (!promptOnly || !data.answered)}
++  <Card.Root style={data.answered ? '' : 'border-color:var(--primary);box-shadow:0 0 0 1px var(--primary)'}>
++    <Card.Header>
++      <Card.Title>Are you in a program that uses Inkra?</Card.Title>
++      <Card.Description>
++        Some programs use Inkra to keep your case record. If you are in one, your case manager can see your progress
++        here. If you are just taking a course on your own, choose No and nothing is sent.
++      </Card.Description>
++    </Card.Header>
++    <Card.Content class="space-y-3">
++      {#if data.answered}
++        <p class="text-sm">
++          {#if data.connected}
++            <b>Yes, connected.</b> Courses your program assigned are shared automatically. Choose any other courses to share
++            with your case manager.
++          {:else}
++            <b>No.</b> Nothing is sent to a case management program.
++          {/if}
++        </p>
++      {/if}
++      {#if !promptOnly && data.connected && (data.courses ?? []).length}
++        <ul class="space-y-2">
++          {#each data.courses ?? [] as c (c.id)}
++            <li class="flex items-center justify-between gap-3 text-sm">
++              <span>{c.title}</span>
++              {#if c.how === 'auto'}
++                <span class="ui:text-muted-foreground">Shared by your program</span>
++              {:else}
++                <label class="flex items-center gap-2">
++                  <input type="checkbox" checked={shared.includes(c.id)} onchange={() => toggle(c.id)} />
++                  Share with my case manager
++                </label>
++              {/if}
++            </li>
++          {/each}
++        </ul>
++      {/if}
++      <div class="flex flex-wrap gap-2">
++        {#if !data.answered || !data.connected}
++          <button
++            class="rounded-md px-4 py-2 text-sm font-medium"
++            style="background:var(--primary);color:var(--primary-foreground)"
++            disabled={busy}
++            onclick={() => save(true)}>Yes, I'm in a program that uses Inkra</button
++          >
++        {:else}
++          <Button size="sm" disabled={busy} onclick={() => save(true)}>Save course sharing</Button>
++        {/if}
++        {#if !data.answered || data.connected}
++          <Button variant="outline" size="sm" disabled={busy} onclick={() => save(false)}
++            >{data.answered ? 'Disconnect' : 'No'}</Button
++          >
++        {/if}
++      </div>
++      {#if msg}<p class="text-sm">{msg}</p>{/if}
++    </Card.Content>
++  </Card.Root>
++{/if}
+diff --git a/apps/dashboard/src/routes/(app)/lms/+page.svelte b/apps/dashboard/src/routes/(app)/lms/+page.svelte
+index c4a06cd7..d5880b3b 100644
+--- a/apps/dashboard/src/routes/(app)/lms/+page.svelte
++++ b/apps/dashboard/src/routes/(app)/lms/+page.svelte
+@@ -6,6 +6,7 @@
+   import { coursesApi } from '$features/course/api';
+   import { getCourseProgressCounts } from '$features/course/utils/functions';
+   import * as Page from '@cio/ui/base/page';
++  import InkraConnection from '$lib/features/scrybe/inkra-connection.svelte';
+ 
+   const todayLabel = new Intl.DateTimeFormat('en-US', {
+     weekday: 'long',
+@@ -58,6 +59,7 @@
+ 
+   <Page.Body>
+     {#snippet child()}
++      <div class="mb-4"><InkraConnection promptOnly /></div>
+       <DashboardPage />
+     {/snippet}
+   </Page.Body>
+-- 
+2.43.0
+

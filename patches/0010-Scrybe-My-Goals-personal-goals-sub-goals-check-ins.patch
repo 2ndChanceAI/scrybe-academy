@@ -1,7 +1,7 @@
 From 24ae243dd0d7eb3bdeee26be36099d614ff0af74 Mon Sep 17 00:00:00 2001
 From: Scrybe Solutions <dev@scrybesolutions.com>
 Date: Sun, 8 Nov 2026 20:37:26 -0800
-Subject: [PATCH 10/19] Scrybe: My Goals (personal goals, sub-goals, check-ins)
+Subject: [PATCH 10/20] Scrybe: My Goals (personal goals, sub-goals, check-ins)
 
 - Templates: graduate a secured card, pay off a loan (amount, term, payment,
   optional pay-it-off-sooner target), or a custom monthly/weekly goal

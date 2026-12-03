@@ -1,7 +1,7 @@
 From da7e7cfd560fc5650dd86e4db2e4357ff1281adb Mon Sep 17 00:00:00 2001
 From: Scrybe Solutions <dev@scrybesolutions.com>
 Date: Sun, 8 Nov 2026 19:05:29 -0800
-Subject: [PATCH 06/19] Scrybe: Dispute Helper without uploads (self-check +
+Subject: [PATCH 06/20] Scrybe: Dispute Helper without uploads (self-check +
  letters only)
 
 - Remove document upload, in-browser scanner, server re-check and saved documents

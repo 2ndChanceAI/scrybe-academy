@@ -1,7 +1,7 @@
 From 5e0f37d5603043eaf77b8bce6bae1fca1b5714aa Mon Sep 17 00:00:00 2001
 From: Scrybe Solutions <dev@scrybesolutions.com>
 Date: Wed, 2 Dec 2026 23:31:29 -0800
-Subject: [PATCH 19/19] Scrybe: Inkra link sends only verified learners, and
+Subject: [PATCH 19/20] Scrybe: Inkra link sends only verified learners, and
  goal types instead of goal titles
 
 Unverified sign-ups could use a client's email and put results on that client's Inkra record.

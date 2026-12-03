@@ -1,7 +1,7 @@
 From e90dbf980446e2ef1059113aad12fb454664a117 Mon Sep 17 00:00:00 2001
 From: Scrybe Solutions <dev@scrybesolutions.com>
 Date: Sun, 8 Nov 2026 18:43:08 -0800
-Subject: [PATCH 05/19] Scrybe: Find your dispute questions and fill-in letter
+Subject: [PATCH 05/20] Scrybe: Find your dispute questions and fill-in letter
  sections
 
 - Guided questions map a situation to the CFPB complaint category (product, issue,

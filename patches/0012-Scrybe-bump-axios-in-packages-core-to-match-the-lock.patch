@@ -1,7 +1,7 @@
 From 23fd451f753b99c3cb7b2f3074f024ae94c1da5f Mon Sep 17 00:00:00 2001
 From: Scrybe Solutions <dev@scrybesolutions.com>
 Date: Mon, 9 Nov 2026 03:31:52 -0800
-Subject: [PATCH 12/19] Scrybe: bump axios in packages/core to match the
+Subject: [PATCH 12/20] Scrybe: bump axios in packages/core to match the
  lockfile
 
 Patch 0007 updated the lockfile and the api/dashboard manifests but missed
