@@ -1,0 +1,191 @@
+From 3e04472c3c4f02bd394bd5d13344b1f20d4d5267 Mon Sep 17 00:00:00 2001
+From: Scrybe Solutions <rj@scrybesolutions.com>
+Date: Wed, 2 Dec 2026 20:55:07 -0800
+Subject: [PATCH] Scrybe: Inkra link, signed course.completed events to Inkra
+
+---
+ apps/api/src/routes/scrybe/index.ts      |   3 +
+ apps/api/src/routes/scrybe/inkra-link.ts | 131 +++++++++++++++++++++++
+ apps/api/src/routes/scrybe/wix-sync.ts   |   2 +-
+ 3 files changed, 135 insertions(+), 1 deletion(-)
+ create mode 100644 apps/api/src/routes/scrybe/inkra-link.ts
+
+diff --git a/apps/api/src/routes/scrybe/index.ts b/apps/api/src/routes/scrybe/index.ts
+index 325846c1..367c7833 100644
+--- a/apps/api/src/routes/scrybe/index.ts
++++ b/apps/api/src/routes/scrybe/index.ts
+@@ -9,6 +9,7 @@
+  *  GET  /scrybe/impact          Admin: funder-ready numbers for the whole academy
+  *  POST /scrybe/wix/:siteName/enroll   Wix "Send HTTP request" -> course invite email (x-scrybe-key header)
+  *  /scrybe/wix-sync               Admin: outgoing events to a Wix automation (see wix-sync.ts)
++ *  (no route)                     Inkra link: signed course.completed events to Inkra (see inkra-link.ts)
+  *  /scrybe/disputes                Dispute Helper letter records, no PII (see disputes.ts)
+  *  /scrybe/goals                   My Goals: personal goals, sub-goals, check-ins (see goals.ts)
+  *  /scrybe/coaching                Coach assignments, encounter log, grant exports (see coaching.ts)
+@@ -28,11 +29,13 @@ import { orgAdminMiddleware } from '@api/middlewares/org-admin';
+ import { createStudentInvite } from '@api/services/course/invite';
+ import { piiInText } from '@cio/utils/scrybe';
+ import { startWixSync, wixSyncRouter } from './wix-sync';
++import { startInkraLink } from './inkra-link';
+ import { disputesRouter } from './disputes';
+ import { goalsRouter } from './goals';
+ import { coachingRouter } from './coaching';
+ 
+ startWixSync();
++startInkraLink();
+ 
+ // Validation errors: send back one plain message, not the schema details.
+ const valid = <T extends z.ZodTypeAny>(schema: T) =>
+diff --git a/apps/api/src/routes/scrybe/inkra-link.ts b/apps/api/src/routes/scrybe/inkra-link.ts
+new file mode 100644
+index 00000000..c45ce601
+--- /dev/null
++++ b/apps/api/src/routes/scrybe/inkra-link.ts
+@@ -0,0 +1,131 @@
++/**
++ * Scrybe Inkra link: sends "course completed" events to Inkra so the matching Inkra enrollment is marked completed.
++ * Inkra side: academy-webhook function and migration 0020 (docs/academy-link.md in the Inkra repo).
++ *
++ * Off unless all four settings are present:
++ *   INKRA_LINK_URL          https://<project>.supabase.co/functions/v1/academy-webhook
++ *   INKRA_LINK_ORG          the Inkra organization id
++ *   INKRA_LINK_SECRET       the secret Inkra showed once when the link was created
++ *   INKRA_LINK_ACADEMY_ORG  the Scrybe Academy organization whose courses count
++ *
++ * Every request is signed: HMAC-SHA256 over "<unix seconds>.<body>" with the secret.
++ * Only completions after the link is first switched on are sent, so history is not replayed.
++ * Each event is sent once (tracked in scrybe_inkra_outbound) and retried up to 5 times.
++ * Only the email, course slug and an event id leave Scrybe Academy. Inkra does the matching.
++ */
++import { createHmac } from 'node:crypto';
++import { sql } from 'drizzle-orm';
++import { db } from '@cio/db/drizzle';
++import { collectEvents, ensureSyncTables } from './wix-sync';
++
++const rows = <T>(r: unknown) => ((r as { rows?: T[] }).rows ?? (r as T[])) as T[];
++
++type LinkSettings = { url: string; inkraOrg: string; secret: string; academyOrg: string };
++
++export function inkraLinkSettings(env: NodeJS.ProcessEnv = process.env): LinkSettings | null {
++  const url = env.INKRA_LINK_URL ?? '';
++  const inkraOrg = env.INKRA_LINK_ORG ?? '';
++  const secret = env.INKRA_LINK_SECRET ?? '';
++  const academyOrg = env.INKRA_LINK_ACADEMY_ORG ?? '';
++  if (!url.startsWith('https://') || !inkraOrg || secret.length < 48 || !academyOrg) return null;
++  return { url, inkraOrg, secret, academyOrg };
++}
++
++/** Headers Inkra's academy-webhook checks. Exported for tests. */
++export function signInkra(secret: string, inkraOrg: string, body: string, now = Date.now()) {
++  const stamp = String(Math.floor(now / 1000));
++  const signature = createHmac('sha256', secret).update(`${stamp}.${body}`).digest('hex');
++  return {
++    'content-type': 'application/json',
++    'user-agent': 'ScrybeAcademy-InkraLink/1.0',
++    'x-scrybe-org': inkraOrg,
++    'x-scrybe-timestamp': stamp,
++    'x-scrybe-signature': `sha256=${signature}`
++  };
++}
++
++let tablesReady: Promise<void> | null = null;
++function ensureLinkTables() {
++  tablesReady ??= (async () => {
++    await ensureSyncTables();
++    await db.execute(sql`
++      create table if not exists scrybe_inkra_link (
++        organization_id uuid primary key,
++        enabled_at timestamptz not null default now()
++      )`);
++    await db.execute(sql`
++      create table if not exists scrybe_inkra_outbound (
++        id uuid primary key default gen_random_uuid(),
++        organization_id uuid not null,
++        event_key text not null unique,
++        payload jsonb not null,
++        status int,
++        error text,
++        attempts int not null default 0,
++        created_at timestamptz not null default now(),
++        sent_at timestamptz
++      )`);
++  })();
++  return tablesReady;
++}
++
++/** One pass: queue new completions, then send anything unsent. */
++export async function runInkraLink(settings = inkraLinkSettings()) {
++  if (!settings) return;
++  await ensureLinkTables();
++  await db.execute(sql`
++    insert into scrybe_inkra_link (organization_id) values (${settings.academyOrg})
++    on conflict (organization_id) do nothing`);
++  const [link] = rows<{ enabled_at: string }>(
++    await db.execute(sql`select enabled_at from scrybe_inkra_link where organization_id = ${settings.academyOrg}`)
++  );
++
++  for (const e of await collectEvents(settings.academyOrg, link.enabled_at)) {
++    if (e.event !== 'course.completed') continue;
++    const payload = {
++      event: 'course.completed',
++      eventKey: e.event_key,
++      email: e.payload.email,
++      courseSlug: e.payload.courseSlug,
++      at: e.payload.at
++    };
++    await db.execute(sql`
++      insert into scrybe_inkra_outbound (organization_id, event_key, payload)
++      values (${settings.academyOrg}, ${e.event_key}, ${JSON.stringify(payload)}::jsonb)
++      on conflict (event_key) do nothing`);
++  }
++
++  const queue = rows<{ id: string; payload: unknown }>(
++    await db.execute(sql`
++      select id, payload from scrybe_inkra_outbound
++      where organization_id = ${settings.academyOrg} and sent_at is null and attempts < 5
++      order by created_at limit 50`)
++  );
++  for (const q of queue) {
++    const body = JSON.stringify(q.payload);
++    let status = 0;
++    let error: string | null = null;
++    try {
++      const res = await fetch(settings.url, {
++        method: 'POST',
++        headers: signInkra(settings.secret, settings.inkraOrg, body),
++        body,
++        signal: AbortSignal.timeout(10_000)
++      });
++      status = res.status;
++      error = res.ok ? null : (await res.text()).slice(0, 300);
++    } catch (e) {
++      error = (e as Error).message.slice(0, 300);
++    }
++    const ok = status >= 200 && status < 300;
++    await db.execute(sql`
++      update scrybe_inkra_outbound set status = ${status}, error = ${error}, attempts = attempts + 1,
++        sent_at = ${ok ? sql`now()` : sql`null`} where id = ${q.id}`);
++  }
++}
++
++let timer: ReturnType<typeof setInterval> | null = null;
++export function startInkraLink(intervalMs = 60_000) {
++  if (timer || !inkraLinkSettings()) return;
++  timer = setInterval(() => runInkraLink().catch((e) => console.error('[scrybe-inkra-link]', e)), intervalMs);
++}
+diff --git a/apps/api/src/routes/scrybe/wix-sync.ts b/apps/api/src/routes/scrybe/wix-sync.ts
+index cbc5ce80..1364419e 100644
+--- a/apps/api/src/routes/scrybe/wix-sync.ts
++++ b/apps/api/src/routes/scrybe/wix-sync.ts
+@@ -60,7 +60,7 @@ export function ensureSyncTables() {
+ type Pending = { event_key: string; event: string; payload: Record<string, unknown> };
+ 
+ /** New events for one org since sync was switched on. */
+-async function collectEvents(orgId: string, since: string): Promise<Pending[]> {
++export async function collectEvents(orgId: string, since: string): Promise<Pending[]> {
+   const base = sql`
+     from groupmember gm
+     join course c on c.group_id = gm.group_id
+-- 
+2.43.0
+

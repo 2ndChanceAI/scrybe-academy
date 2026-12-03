@@ -6,7 +6,7 @@ The idea came from my own life. I came home from incarceration with a 495 credit
 
 ![Scrybe Academy home](screenshots/05-after-scrybe-academy-home.jpg)
 
-## What I built (14 patches)
+## What I built (15 patches)
 
 | Feature | What it does |
 |---|---|
@@ -20,6 +20,7 @@ The idea came from my own life. I came home from incarceration with a 495 credit
 | **Impact dashboard** | People reached, enrollments, completion rate, certificates and credit outcomes |
 | **AAN Directory** | Members and partner organizations of the Advocacy and Access Network |
 | **Wix intake and Wix Sync** | Website sign-ups enroll people; academy activity flows back to Wix automations |
+| **Inkra link** | When someone finishes a course, a signed event tells [Inkra](https://github.com/2ndChanceAI/inkra-showcase) to mark the matching program enrollment completed, so it counts in funder reports. Only the email, course and an event id are sent |
 
 ## Screenshots
 
