@@ -6,7 +6,7 @@ The idea came from my own life. I came home from incarceration with a 495 credit
 
 ![Scrybe Academy home](screenshots/05-after-scrybe-academy-home.jpg)
 
-## What I built (16 patches)
+## What I built (17 patches)
 
 | Feature | What it does |
 |---|---|
@@ -20,7 +20,7 @@ The idea came from my own life. I came home from incarceration with a 495 credit
 | **Impact dashboard** | People reached, enrollments, completion rate, certificates and credit outcomes |
 | **AAN Directory** | Members and partner organizations of the Advocacy and Access Network |
 | **Wix intake and Wix Sync** | Website sign-ups enroll people; academy activity flows back to Wix automations |
-| **Inkra link** | Sends each participant's results to their case record in [Inkra](https://github.com/2ndChanceAI/inkra-showcase) over signed requests: course completions, lessons, exercise scores, attendance, certificates, credit milestones and goal progress. Credit data follows the participant's choice, or the program's when a grant requires it (participants see a notice). Credit notes and dollar amounts are never sent |
+| **Inkra link** | Two-way link with [Inkra](https://github.com/2ndChanceAI/inkra-showcase) over signed requests. Learners in courses linked to an Inkra program join that program's roster (new people are created there as Pending for staff review), and clients Inkra staff enroll get an invite to the course. Each participant's results go to their case record: course completions, lessons, exercise scores, attendance, certificates, credit milestones and goal progress. Credit data follows the participant's choice, or the program's when a grant requires it (participants see a notice). Credit notes and dollar amounts are never sent |
 
 ## Screenshots
 

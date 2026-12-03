@@ -1,0 +1,233 @@
+From 13888bdd934226316523c786bd85d9779086c0a2 Mon Sep 17 00:00:00 2001
+From: Scrybe Solutions <rj@scrybesolutions.com>
+Date: Wed, 2 Dec 2026 21:16:22 -0800
+Subject: [PATCH] Scrybe: Inkra link sends course joins and names, and invites
+ clients Inkra staff put on linked programs
+
+---
+ apps/api/src/routes/scrybe/inkra-link.ts | 124 +++++++++++++++++++----
+ 1 file changed, 102 insertions(+), 22 deletions(-)
+
+diff --git a/apps/api/src/routes/scrybe/inkra-link.ts b/apps/api/src/routes/scrybe/inkra-link.ts
+index d27a3e5a..7c265d2b 100644
+--- a/apps/api/src/routes/scrybe/inkra-link.ts
++++ b/apps/api/src/routes/scrybe/inkra-link.ts
+@@ -3,10 +3,16 @@
+  * Inkra side: academy-webhook function and migration 0020 (docs/academy-link.md in the Inkra repo).
+  *
+  * What is sent:
++ *   course.enrolled    puts the person on the linked Inkra program's roster
+  *   course.completed   marks the matching Inkra program enrollment completed
+  *   outcome            lesson finished, graded exercise score, live-session attendance, certificate,
+  *                      credit milestone, goal progress (on the client record in Inkra)
+  *
++ * A person with no Inkra client yet is created there as Pending, but only for courses linked to an Inkra program.
++ *
++ * What comes back: clients Inkra staff put on a linked program get an invite to that course here
++ * (invites.pull, then invites.sent to confirm). People already in the course are not invited again.
++ *
+  * Credit milestones and goals follow INKRA_LINK_CREDIT:
+  *   participant (default)  only for people who chose to share; scores only if they chose "progress and scores"
+  *   program                always, with scores, because the program's grant requires it. Participants see a
+@@ -27,6 +33,7 @@
+ import { createHmac } from 'node:crypto';
+ import { sql } from 'drizzle-orm';
+ import { db } from '@cio/db/drizzle';
++import { createStudentInvite } from '@api/services/course/invite';
+ import { collectEvents, ensureSyncTables } from './wix-sync';
+ 
+ const rows = <T>(r: unknown) => ((r as { rows?: T[] }).rows ?? (r as T[])) as T[];
+@@ -92,6 +99,8 @@ type Outcome = {
+     event: 'outcome';
+     eventKey: string;
+     email: string;
++    firstName: string | null;
++    lastName: string | null;
+     kind: 'lesson' | 'exercise' | 'attendance' | 'certificate' | 'credit_milestone' | 'goal';
+     sourceKey: string;
+     courseSlug: string | null;
+@@ -108,6 +117,10 @@ type Outcome = {
+ const n = (v: unknown) => (v == null || v === '' || Number.isNaN(Number(v)) ? null : Number(v));
+ const s = (v: unknown) => (v == null || v === '' ? null : String(v));
+ const iso = (v: unknown) => new Date(String(v)).toISOString();
++const nameParts = (full: unknown) => {
++  const [first, ...rest] = String(full ?? '').trim().split(/\s+/);
++  return { firstName: first || null, lastName: rest.join(' ') || null };
++};
+ 
+ function outcome(kind: Outcome['payload']['kind'], version: string, r: Record<string, unknown>, extra: Partial<Outcome['payload']>): Outcome {
+   const eventKey = `outcome:${kind}:${r.id}:${version}`.slice(0, 120);
+@@ -117,6 +130,7 @@ function outcome(kind: Outcome['payload']['kind'], version: string, r: Record<st
+       event: 'outcome',
+       eventKey,
+       email: String(r.email ?? ''),
++      ...nameParts(r.fullname),
+       kind,
+       sourceKey: `${kind}:${r.id}`,
+       courseSlug: s(r.course_slug),
+@@ -139,7 +153,7 @@ export async function collectOutcomes(orgId: string, since: string, credit: Cred
+ 
+   const lessons = rows<Record<string, unknown>>(
+     await db.execute(sql`
+-      select lc.id, coalesce(lc.updated_at, lc.created_at) as at, p.email, c.slug as course_slug, c.title as course_title, l.title as item_title
++      select lc.id, coalesce(lc.updated_at, lc.created_at) as at, p.email, p.fullname, c.slug as course_slug, c.title as course_title, l.title as item_title
+       from lesson_completion lc
+       join lesson l on l.id = lc.lesson_id
+       join course c on c.id = l.course_id ${courseScope}
+@@ -150,7 +164,7 @@ export async function collectOutcomes(orgId: string, since: string, credit: Cred
+ 
+   const exercises = rows<Record<string, unknown>>(
+     await db.execute(sql`
+-      select sb.id, sb.updated_at as at, p.email, c.slug as course_slug, c.title as course_title, e.title as item_title,
++      select sb.id, sb.updated_at as at, p.email, p.fullname, c.slug as course_slug, c.title as course_title, e.title as item_title,
+              sb.total as score, (select sum(q.points) from question q where q.exercise_id = e.id) as max_score
+       from submission sb
+       join exercise e on e.id = sb.exercise_id
+@@ -164,7 +178,7 @@ export async function collectOutcomes(orgId: string, since: string, credit: Cred
+ 
+   const attendance = rows<Record<string, unknown>>(
+     await db.execute(sql`
+-      select ga.id, coalesce(ga.updated_at, ga.created_at) as at, p.email, c.slug as course_slug, c.title as course_title,
++      select ga.id, coalesce(ga.updated_at, ga.created_at) as at, p.email, p.fullname, c.slug as course_slug, c.title as course_title,
+              l.title as item_title, ga.is_present
+       from group_attendance ga
+       join course c on c.id = ga.course_id ${courseScope}
+@@ -177,7 +191,7 @@ export async function collectOutcomes(orgId: string, since: string, credit: Cred
+ 
+   const certificates = rows<Record<string, unknown>>(
+     await db.execute(sql`
+-      select ci.id, ci.issued_at as at, p.email, c.slug as course_slug, c.title as course_title, c.title as item_title, ci.status
++      select ci.id, ci.issued_at as at, p.email, p.fullname, c.slug as course_slug, c.title as course_title, c.title as item_title, ci.status
+       from course_certificate_issue ci
+       join course c on c.id = ci.course_id ${courseScope}
+       join profile p on p.id = ci.profile_id
+@@ -237,11 +251,13 @@ export async function runInkraLink(settings = inkraLinkSettings()) {
+   );
+ 
+   for (const e of await collectEvents(settings.academyOrg, link.enabled_at)) {
+-    if (e.event !== 'course.completed') continue;
++    if (e.event !== 'course.completed' && e.event !== 'course.enrolled') continue;
+     const payload = {
+-      event: 'course.completed',
++      event: e.event,
+       eventKey: e.event_key,
+       email: e.payload.email,
++      firstName: e.payload.firstName || null,
++      lastName: e.payload.lastName || null,
+       courseSlug: e.payload.courseSlug,
+       at: e.payload.at
+     };
+@@ -264,21 +280,7 @@ export async function runInkraLink(settings = inkraLinkSettings()) {
+       order by created_at limit 200`)
+   );
+   for (const q of queue) {
+-    const body = JSON.stringify(q.payload);
+-    let status = 0;
+-    let error: string | null = null;
+-    try {
+-      const res = await fetch(settings.url, {
+-        method: 'POST',
+-        headers: signInkra(settings.secret, settings.inkraOrg, body),
+-        body,
+-        signal: AbortSignal.timeout(10_000)
+-      });
+-      status = res.status;
+-      error = res.ok ? null : (await res.text()).slice(0, 300);
+-    } catch (e) {
+-      error = (e as Error).message.slice(0, 300);
+-    }
++    const { status, error } = await postInkra(settings, q.payload);
+     const ok = status >= 200 && status < 300;
+     await db.execute(sql`
+       update scrybe_inkra_outbound set status = ${status}, error = ${error}, attempts = attempts + 1,
+@@ -286,8 +288,86 @@ export async function runInkraLink(settings = inkraLinkSettings()) {
+   }
+ }
+ 
++async function postInkra(settings: LinkSettings, payload: unknown) {
++  const body = JSON.stringify(payload);
++  try {
++    const res = await fetch(settings.url, {
++      method: 'POST',
++      headers: signInkra(settings.secret, settings.inkraOrg, body),
++      body,
++      signal: AbortSignal.timeout(10_000)
++    });
++    const text = await res.text();
++    return { status: res.status, error: res.ok ? null : text.slice(0, 300), text };
++  } catch (e) {
++    return { status: 0, error: (e as Error).message.slice(0, 300), text: '' };
++  }
++}
++
++type Invite = { id: string; email: string; first_name: string | null; last_name: string | null; course_slug: string };
++
++/** Inkra to Scrybe Academy: invite clients that Inkra staff put on a linked program. */
++export async function pullInkraInvites(settings = inkraLinkSettings()) {
++  if (!settings) return;
++  const pulled = await postInkra(settings, { event: 'invites.pull' });
++  if (pulled.status !== 200) return;
++  let invites: Invite[] = [];
++  try {
++    invites = (JSON.parse(pulled.text) as { invites?: Invite[] }).invites ?? [];
++  } catch {
++    return;
++  }
++  const done: string[] = [];
++  for (const inv of invites) {
++    const email = String(inv.email ?? '').trim().toLowerCase();
++    if (!email) continue;
++    const [course] = rows<{ id: string; group_id: string; owner: string | null }>(
++      await db.execute(sql`
++        select c.id, c.group_id,
++          (select m.profile_id from organizationmember m where m.organization_id = g.organization_id and m.role_id = 1
++             order by m.created_at limit 1) as owner
++        from course c join "group" g on g.id = c.group_id
++        where g.organization_id = ${settings.academyOrg} and c.slug = ${inv.course_slug}
++        limit 1`)
++    );
++    if (!course?.owner) continue;
++    const [member] = rows<{ id: string }>(
++      await db.execute(sql`
++        select gm.id from groupmember gm join profile p on p.id = gm.profile_id
++        where gm.group_id = ${course.group_id} and lower(p.email) = ${email} limit 1`)
++    );
++    if (!member) {
++      try {
++        await createStudentInvite(
++          course.id,
++          course.owner,
++          {
++            preset: 'ONE_TIME_24H',
++            allowedEmails: [email],
++            recipientEmails: [email],
++            sendEmail: true,
++            metadata: { source: 'inkra', firstName: inv.first_name ?? '', lastName: inv.last_name ?? '' }
++          } as never,
++          'public_api'
++        );
++      } catch (e) {
++        console.error('[scrybe-inkra-link] invite failed', (e as Error).message);
++        continue;
++      }
++    }
++    done.push(inv.id);
++  }
++  if (done.length) await postInkra(settings, { event: 'invites.sent', ids: done });
++}
++
+ let timer: ReturnType<typeof setInterval> | null = null;
+ export function startInkraLink(intervalMs = 60_000) {
+   if (timer || !inkraLinkSettings()) return;
+-  timer = setInterval(() => runInkraLink().catch((e) => console.error('[scrybe-inkra-link]', e)), intervalMs);
++  timer = setInterval(
++    () =>
++      runInkraLink()
++        .then(() => pullInkraInvites())
++        .catch((e) => console.error('[scrybe-inkra-link]', e)),
++    intervalMs
++  );
+ }
+-- 
+2.43.0
+
