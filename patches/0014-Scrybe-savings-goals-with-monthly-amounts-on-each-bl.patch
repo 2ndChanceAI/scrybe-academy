@@ -1,0 +1,563 @@
+From a629cd4e3b145e7136c3e0560e63aa250037676a Mon Sep 17 00:00:00 2001
+From: Scrybe Solutions <dev@scrybesolutions.com>
+Date: Tue, 10 Nov 2026 07:32:31 -0800
+Subject: [PATCH] Scrybe: savings goals with monthly amounts on each block
+
+- "My own goal" takes an optional total to save; it is split across the
+  months (or weeks) and each calendar block shows what to put away
+- Change amounts: edit the total or any single month; months not yet
+  touched make up the difference, months already checked in stay put
+- Key numbers for savings goals: saved so far, this month's amount, left
+  to save; check-ins default to the planned amount
+- Starting sub-goals for savings: a quarter, halfway, all saved
+- API: plan column (jsonb) on scrybe_goal; PATCH accepts amount and plan
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KvbYiLx83QyswKKtxCWAHs
+---
+ apps/api/src/routes/scrybe/goals.ts           |  15 +-
+ .../src/lib/features/scrybe/goals.ts          |  72 +++++-
+ .../src/lib/features/scrybe/my-goals.svelte   | 221 ++++++++++++++++--
+ 3 files changed, 283 insertions(+), 25 deletions(-)
+
+diff --git a/apps/api/src/routes/scrybe/goals.ts b/apps/api/src/routes/scrybe/goals.ts
+index 6e2c7c0..b354be4 100644
+--- a/apps/api/src/routes/scrybe/goals.ts
++++ b/apps/api/src/routes/scrybe/goals.ts
+@@ -6,7 +6,7 @@
+  *
+  *  GET    /scrybe/goals                     Your goals with sub-goals and check-ins
+  *  POST   /scrybe/goals                     Create a goal (with optional starting sub-goals)
+- *  PATCH  /scrybe/goals/:id                 Edit title, target, payment, status
++ *  PATCH  /scrybe/goals/:id                 Edit title, target, payment, savings total and plan, status
+  *  DELETE /scrybe/goals/:id                 Delete one of your goals
+  *  POST   /scrybe/goals/:id/subgoals        Add a sub-goal
+  *  PATCH  /scrybe/goals/subgoals/:sid       Mark a sub-goal done or not done
+@@ -69,6 +69,8 @@ function ensureTables() {
+         created_at timestamptz not null default now(),
+         unique (goal_id, period)
+       )`);
++    // Savings plan: the amount to put away in each period (custom goals with a total). Null = even split.
++    await db.execute(sql`alter table scrybe_goal add column if not exists plan jsonb`);
+   })();
+   return ready;
+ }
+@@ -101,12 +103,15 @@ const ZGoal = z.object({
+   cadence: z.enum(['monthly', 'weekly']).default('monthly'),
+   amount: money.optional(),
+   monthlyPayment: money.optional(),
++  plan: z.array(money).max(520).optional(),
+   subgoals: z.array(ZSub).max(12).default([])
+ });
+ const ZGoalPatch = z.object({
+   title: text(120).pipe(z.string().min(2)).optional(),
+   targetMonths: z.number().int().min(1).max(120).optional(),
+   monthlyPayment: money.nullable().optional(),
++  amount: money.nullable().optional(),
++  plan: z.array(money).max(520).nullable().optional(),
+   status: z.enum(['active', 'done', 'archived']).optional()
+ });
+ const ZCheckin = z.object({
+@@ -139,7 +144,7 @@ export const goalsRouter = new Hono()
+     const goals = rows<Record<string, unknown>>(
+       await db.execute(sql`
+         select g.id, g.kind, g.title, g.start_date as "startDate", g.target_months as "targetMonths", g.cadence,
+-               g.amount::float as amount, g.monthly_payment::float as "monthlyPayment", g.status,
++               g.amount::float as amount, g.monthly_payment::float as "monthlyPayment", g.plan, g.status,
+                g.created_at as "createdAt", g.completed_at as "completedAt",
+                coalesce((select json_agg(json_build_object('id', s.id, 'title', s.title, 'targetDate', s.target_date,
+                    'targetCount', s.target_count, 'targetMonths', s.target_months, 'doneAt', s.done_at) order by s.sort, s.target_date)
+@@ -160,9 +165,9 @@ export const goalsRouter = new Hono()
+     if (b.kind === 'loan' && !b.amount) return c.json({ success: false, error: 'Enter the loan amount' }, 400);
+     const [g] = rows<{ id: string }>(
+       await db.execute(sql`
+-        insert into scrybe_goal (organization_id, profile_id, kind, title, start_date, target_months, cadence, amount, monthly_payment)
++        insert into scrybe_goal (organization_id, profile_id, kind, title, start_date, target_months, cadence, amount, monthly_payment, plan)
+         values (${orgId}, ${userId}, ${b.kind}, ${b.title}, ${b.startDate ?? sql`current_date`}, ${b.targetMonths},
+-                ${b.cadence}, ${b.amount ?? null}, ${b.monthlyPayment ?? null})
++                ${b.cadence}, ${b.amount ?? null}, ${b.monthlyPayment ?? null}, ${b.plan ? JSON.stringify(b.plan) : null}::jsonb)
+         returning id`)
+     );
+     for (const [i, s] of b.subgoals.entries()) {
+@@ -184,6 +189,8 @@ export const goalsRouter = new Hono()
+         title = coalesce(${b.title ?? null}, title),
+         target_months = coalesce(${b.targetMonths ?? null}, target_months),
+         monthly_payment = ${b.monthlyPayment === undefined ? sql`monthly_payment` : b.monthlyPayment},
++        amount = ${b.amount === undefined ? sql`amount` : b.amount},
++        plan = ${b.plan === undefined ? sql`plan` : sql`${b.plan ? JSON.stringify(b.plan) : null}::jsonb`},
+         status = coalesce(${b.status ?? null}, status),
+         completed_at = case when ${b.status ?? null} = 'done' then now() when ${b.status ?? null} = 'active' then null else completed_at end
+       where id = ${id}`);
+diff --git a/apps/dashboard/src/lib/features/scrybe/goals.ts b/apps/dashboard/src/lib/features/scrybe/goals.ts
+index a4d0eb9..f33070e 100644
+--- a/apps/dashboard/src/lib/features/scrybe/goals.ts
++++ b/apps/dashboard/src/lib/features/scrybe/goals.ts
+@@ -19,6 +19,7 @@ export type Goal = {
+   cadence: 'monthly' | 'weekly';
+   amount: number | null;
+   monthlyPayment: number | null;
++  plan?: number[] | null; // custom goals with a total: amount to put away each period
+   status: 'active' | 'done' | 'archived';
+   subgoals: SubGoal[];
+   checkins: CheckIn[];
+@@ -40,12 +41,31 @@ export const addMonths = (s: string, n: number) => {
+ };
+ export const todayIso = () => iso(new Date());
+ export const money = (n: number | null | undefined) =>
+-  n == null ? '$0' : n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
++  n == null
++    ? '$0'
++    : n.toLocaleString('en-US', {
++        style: 'currency',
++        currency: 'USD',
++        minimumFractionDigits: Number.isInteger(n) ? 0 : 2,
++        maximumFractionDigits: Number.isInteger(n) ? 0 : 2
++      });
+ export const monthYear = (s: string) => parse(s).toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
+ export const shortDate = (s: string) => parse(s).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+ 
+ /** Starting sub-goals for each template. */
+-export function templateSubgoals(kind: GoalKind, months: number, start: string, payoffMonths?: number) {
++export function templateSubgoals(
++  kind: GoalKind,
++  months: number,
++  start: string,
++  payoffMonths?: number,
++  savingsTotal?: number
++) {
++  if (kind === 'custom' && savingsTotal)
++    return [
++      { title: `${money(savingsTotal / 4)} saved (a quarter of the way)`, targetCount: 25 },
++      { title: `${money(savingsTotal / 2)} saved (halfway)`, targetCount: 50 },
++      { title: `All ${money(savingsTotal)} saved`, targetCount: 100 }
++    ];
+   if (kind === 'card')
+     return [
+       { title: '3 on-time payments', targetCount: 3 },
+@@ -74,12 +94,52 @@ export type Period = {
+   label: string;
+   state: 'ontime' | 'late' | 'missed' | 'now' | 'upcoming';
+   checkin?: CheckIn;
++  target?: number; // savings goals: amount to put away this period
+ };
+ 
++/** How many check-in periods a goal has. */
++export const periodCount = (g: Pick<Goal, 'cadence' | 'targetMonths'>) =>
++  g.cadence === 'weekly' ? Math.round((g.targetMonths * 52) / 12) : g.targetMonths;
++
++/** A savings goal is a custom goal with a total amount. */
++export const isSavings = (g: Pick<Goal, 'kind' | 'amount'>) => g.kind === 'custom' && (g.amount ?? 0) > 0;
++
++/** Split a total evenly across n periods, in cents, with any leftover cents on the last periods. */
++export function evenSplit(total: number, n: number): number[] {
++  if (n <= 0) return [];
++  const cents = Math.round(total * 100);
++  const base = Math.floor(cents / n);
++  const extra = cents - base * n;
++  return Array.from({ length: n }, (_, i) => (base + (i >= n - extra ? 1 : 0)) / 100);
++}
++
++/**
++ * Keep the plan adding up to the total: periods in `fixed` keep their amounts, and whatever is
++ * left is spread evenly over the rest.
++ */
++export function rebalance(total: number, plan: number[], fixed: Set<number>): number[] {
++  const kept = plan.reduce((s, v, i) => s + (fixed.has(i) ? v : 0), 0);
++  const free = plan.map((_, i) => i).filter((i) => !fixed.has(i));
++  const spread = evenSplit(Math.max(0, total - kept), free.length);
++  const out = [...plan];
++  free.forEach((i, k) => (out[i] = spread[k]));
++  return out;
++}
++
++/** The amount for each period: the saved plan if it still fits the goal, otherwise an even split. */
++export function planFor(g: Goal): number[] | null {
++  if (!isSavings(g)) return null;
++  const n = periodCount(g);
++  const plan = g.plan ?? null;
++  const fits = plan && plan.length === n && Math.abs(plan.reduce((s, v) => s + v, 0) - (g.amount ?? 0)) < 0.01;
++  return fits ? plan : evenSplit(g.amount ?? 0, n);
++}
++
+ /** Every check-in period for the goal, with its status. */
+ export function periods(g: Goal): Period[] {
+   const weekly = g.cadence === 'weekly';
+-  const count = weekly ? Math.round((g.targetMonths * 52) / 12) : g.targetMonths;
++  const count = periodCount(g);
++  const plan = planFor(g);
+   const today = todayIso();
+   const out: Period[] = [];
+   for (let i = 0; i < count; i++) {
+@@ -105,7 +165,7 @@ export function periods(g: Goal): Period[] {
+         : start <= today
+           ? 'now'
+           : 'upcoming';
+-    out.push({ start, label: weekly ? shortDate(start) : monthYear(start), state, checkin });
++    out.push({ start, label: weekly ? shortDate(start) : monthYear(start), state, checkin, target: plan?.[i] });
+   }
+   return out;
+ }
+@@ -135,7 +195,7 @@ export function summary(g: Goal) {
+       ? (parse(termEnd).getFullYear() - parse(projected).getFullYear()) * 12 +
+         (parse(termEnd).getMonth() - parse(projected).getMonth())
+       : null;
+-  const pct = g.kind === 'loan' ? pctPaid : ps.length ? (onTime / ps.length) * 100 : 0;
++  const pct = g.kind === 'loan' || isSavings(g) ? pctPaid : ps.length ? (onTime / ps.length) * 100 : 0;
+   const next = ps.find((p) => p.state === 'now' || p.state === 'missed') ?? ps.find((p) => p.state === 'upcoming');
+   return { ps, onTime, elapsed, streak, paid, total, remaining, pct, projected, termEnd, monthsEarly, pace, next };
+ }
+@@ -147,7 +207,7 @@ export function subStatus(g: Goal, s: SubGoal): SubStatus {
+   const sum = summary(g);
+   if (s.doneAt) return { label: 'Done', tone: 'done' };
+   if (s.targetCount != null) {
+-    if (g.kind === 'loan') {
++    if (g.kind === 'loan' || isSavings(g)) {
+       return sum.pct >= s.targetCount
+         ? { label: 'Done', tone: 'done' }
+         : { label: `${Math.round(sum.pct)}% of ${s.targetCount}%`, tone: 'neutral' };
+diff --git a/apps/dashboard/src/lib/features/scrybe/my-goals.svelte b/apps/dashboard/src/lib/features/scrybe/my-goals.svelte
+index 0af05ed..8ec6b9d 100644
+--- a/apps/dashboard/src/lib/features/scrybe/my-goals.svelte
++++ b/apps/dashboard/src/lib/features/scrybe/my-goals.svelte
+@@ -14,6 +14,11 @@
+     monthYear,
+     shortDate,
+     todayIso,
++    planFor,
++    evenSplit,
++    rebalance,
++    isSavings,
++    periodCount,
+     type Goal,
+     type GoalKind
+   } from './goals';
+@@ -91,7 +96,7 @@
+       value: 'custom',
+       icon: 'flag',
+       label: 'My own goal',
+-      help: 'Anything you want to check in on monthly or weekly, like saving or on-time rent.'
++      help: 'Anything you want to check in on monthly or weekly, like saving up or on-time rent. Add a total to split it into monthly amounts.'
+     }
+   ] as const;
+   let draft = $state({
+@@ -102,7 +107,8 @@
+     cadence: 'monthly' as 'monthly' | 'weekly',
+     amount: '',
+     payment: '',
+-    payoffMonths: ''
++    payoffMonths: '',
++    total: ''
+   });
+   // Sensible defaults each time a different template is picked
+   let lastKind = '';
+@@ -113,6 +119,12 @@
+     draft.title = k === 'card' ? 'Graduate my secured card' : k === 'loan' ? 'Pay off my loan' : '';
+     draft.months = k === 'loan' ? 48 : 6;
+   });
++  // Savings goal preview: the total split over each period
++  const draftPlan = $derived(
++    draft.kind === 'custom' && Number(draft.total) > 0 && Number(draft.months) > 0
++      ? evenSplit(Number(draft.total), periodCount({ cadence: draft.cadence, targetMonths: Number(draft.months) }))
++      : []
++  );
+   const suggestedPayment = $derived(
+     draft.kind === 'loan' && Number(draft.amount) && draft.months ? Math.ceil(Number(draft.amount) / draft.months) : 0
+   );
+@@ -129,13 +141,24 @@
+           startDate: draft.startDate,
+           targetMonths: Number(draft.months),
+           cadence: draft.kind === 'custom' ? draft.cadence : 'monthly',
+-          amount: draft.kind === 'loan' ? Number(draft.amount) || undefined : undefined,
++          amount:
++            draft.kind === 'loan'
++              ? Number(draft.amount) || undefined
++              : draft.kind === 'custom'
++                ? Number(draft.total) || undefined
++                : undefined,
+           monthlyPayment: draft.kind === 'loan' ? Number(draft.payment) || suggestedPayment || undefined : undefined,
+-          subgoals: templateSubgoals(draft.kind as GoalKind, Number(draft.months), draft.startDate, payoff)
++          subgoals: templateSubgoals(
++            draft.kind as GoalKind,
++            Number(draft.months),
++            draft.startDate,
++            payoff,
++            draft.kind === 'custom' ? Number(draft.total) || undefined : undefined
++          )
+         })
+       });
+       creating = false;
+-      draft = { ...draft, kind: '', title: '', amount: '', payment: '', payoffMonths: '' };
++      draft = { ...draft, kind: '', title: '', amount: '', payment: '', payoffMonths: '', total: '' };
+       selectedId = '';
+     }, 'Goal created.');
+   }
+@@ -157,6 +180,56 @@
+       `Added ${months} more months.`
+     );
+   const checkinPeriods = $derived(sum ? sum.ps.filter((p) => p.state !== 'upcoming') : []);
++  const ciTarget = $derived(sum?.ps.find((p) => p.start === ci.period)?.target);
++
++  // ---------- Savings plan (custom goal with a total) ----------
++  let planOpen = $state(false);
++  let planTotal = $state('');
++  let planDraft: number[] = $state([]);
++  let planFixed = new Set<number>();
++  // Months already checked in stay as they are; changes spread over the months still ahead
++  let planLocked = $state(new Set<number>());
++  function openPlan(g: Goal) {
++    planTotal = String(g.amount ?? '');
++    planDraft = [...(planFor(g) ?? [])];
++    planLocked = new Set(summary(g).ps.flatMap((p, i) => (p.checkin ? [i] : [])));
++    planFixed = new Set(planLocked);
++    planOpen = true;
++  }
++  function setTotal(v: string) {
++    planTotal = v;
++    const n = Number(v);
++    if (n > 0) planDraft = rebalance(n, planDraft, planFixed);
++  }
++  function setPeriod(i: number, v: string) {
++    planFixed.add(i);
++    const next = [...planDraft];
++    next[i] = Math.max(0, Number(v) || 0);
++    // If every period is fixed, the total follows the amounts; otherwise the others make up the difference
++    if (planFixed.size >= next.length) {
++      planDraft = next;
++      planTotal = String(Math.round(next.reduce((s, x) => s + x, 0) * 100) / 100);
++    } else planDraft = rebalance(Number(planTotal) || 0, next, planFixed);
++  }
++  function resetPlan() {
++    planFixed = new Set(planLocked);
++    planDraft = rebalance(Number(planTotal) || 0, planDraft, planFixed);
++  }
++  const planSum = $derived(Math.round(planDraft.reduce((s, x) => s + x, 0) * 100) / 100);
++  function savePlan(g: Goal) {
++    const total = Number(planTotal);
++    if (!(total > 0)) return;
++    const even = evenSplit(total, planDraft.length);
++    const isEven = even.every((v, i) => Math.abs(v - planDraft[i]) < 0.005);
++    return act(
++      () =>
++        scrybeApi(`/goals/${g.id}`, {
++          method: 'PATCH',
++          body: JSON.stringify({ amount: total, plan: isEven ? null : planDraft })
++        }).then(() => (planOpen = false)),
++      'Savings plan updated.'
++    );
++  }
+   function saveCheckin() {
+     if (!selected) return;
+     return act(
+@@ -166,7 +239,12 @@
+           body: JSON.stringify({
+             period: ci.period,
+             onTime: ci.onTime,
+-            amount: ci.amount ? Number(ci.amount) : undefined,
++            // Savings goals: "Put it away" with no amount typed counts as the planned amount
++            amount: ci.amount
++              ? Number(ci.amount)
++              : isSavings(selected) && ci.onTime && ciTarget != null
++                ? ciTarget
++                : undefined,
+             note: ci.note || undefined
+           })
+         }).then(() => (ci = { ...ci, amount: '', note: '' })),
+@@ -249,7 +327,11 @@
+           <div class="h-full rounded-full" style="width:{Math.max(3, s.pct)}%;background:var(--primary)"></div>
+         </div>
+         <div class="text-muted-foreground mt-1 text-xs">
+-          {g.kind === 'loan' ? `${money(s.paid)} of ${money(s.total)}` : `${s.onTime} of ${s.ps.length} on time`}
++          {g.kind === 'loan'
++            ? `${money(s.paid)} of ${money(s.total)}`
++            : isSavings(g)
++              ? `${money(s.paid)} of ${money(s.total)} saved`
++              : `${s.onTime} of ${s.ps.length} on time`}
+         </div>
+       </button>
+     {/each}
+@@ -322,6 +404,18 @@
+                   <option value="weekly">Weekly</option>
+                 </select>
+               </label>
++              <label class="space-y-1 text-xs">
++                <span class="text-muted-foreground">Total to save (optional)</span>
++                <Input type="number" min="1" placeholder="e.g. 1000" bind:value={draft.total} />
++              </label>
++              {#if draftPlan.length}
++                <p class="text-sm md:col-span-2" data-testid="savings-preview">
++                  That's <b>{money(draftPlan[0])}</b>
++                  {draft.cadence === 'weekly' ? 'a week' : 'a month'} for {draftPlan.length}
++                  {draft.cadence === 'weekly' ? 'weeks' : 'months'}. Each block on your calendar will show what to put
++                  away, and you can change any month later.
++                </p>
++              {/if}
+             {/if}
+           </div>
+           <div class="flex gap-2">
+@@ -385,6 +479,28 @@
+             {/if}
+           </div>
+         </div>
++      {:else if isSavings(g)}
++        {@const nowTarget = (sum.next ?? sum.ps[sum.ps.length - 1])?.target}
++        <div class="rounded-2xl border p-5">
++          <div class="text-muted-foreground text-sm">Saved so far</div>
++          <div class="text-3xl font-semibold tabular-nums">{money(sum.paid)}</div>
++          <div class="text-muted-foreground text-xs">of {money(sum.total)} ({Math.round(sum.pct)}%)</div>
++          <div class="mt-3 h-2 overflow-hidden rounded-full" style="background:var(--muted)">
++            <div class="h-full rounded-full" style="width:{Math.max(2, sum.pct)}%;background:var(--primary)"></div>
++          </div>
++        </div>
++        <div class="rounded-2xl border p-5">
++          <div class="text-muted-foreground text-sm">
++            Put away {g.cadence === 'weekly' ? 'this week' : 'this month'}
++          </div>
++          <div class="text-3xl font-semibold tabular-nums">{money(nowTarget ?? 0)}</div>
++          <div class="text-muted-foreground text-xs">{sum.streak} in a row on track</div>
++        </div>
++        <div class="rounded-2xl border p-5">
++          <div class="text-muted-foreground text-sm">Left to save</div>
++          <div class="text-3xl font-semibold tabular-nums">{money(sum.remaining)}</div>
++          <div class="text-muted-foreground text-xs">Last deposit {sum.ps[sum.ps.length - 1]?.label}</div>
++        </div>
+       {:else}
+         <div class="rounded-2xl border p-5">
+           <div class="text-muted-foreground text-sm">On-time check-ins</div>
+@@ -443,10 +559,21 @@
+     <!-- Calendar -->
+     <Card.Root>
+       <Card.Header>
+-        <Card.Title>{g.cadence === 'weekly' ? 'Week by week' : 'Month by month'}</Card.Title>
+-        <Card.Description
+-          >Tap a past or current {g.cadence === 'weekly' ? 'week' : 'month'} to check in.</Card.Description
+-        >
++        <div class="flex flex-wrap items-start justify-between gap-2">
++          <div class="space-y-1.5">
++            <Card.Title>{g.cadence === 'weekly' ? 'Week by week' : 'Month by month'}</Card.Title>
++            <Card.Description
++              >{isSavings(g)
++                ? `Each block shows what to put away that ${g.cadence === 'weekly' ? 'week' : 'month'}. Tap one to check in.`
++                : `Tap a past or current ${g.cadence === 'weekly' ? 'week' : 'month'} to check in.`}</Card.Description
++            >
++          </div>
++          {#if isSavings(g)}
++            <Button variant="outline" size="sm" onclick={() => (planOpen ? (planOpen = false) : openPlan(g))}
++              >{planOpen ? 'Close' : 'Change amounts'}</Button
++            >
++          {/if}
++        </div>
+       </Card.Header>
+       <Card.Content>
+         <div class="grid grid-cols-4 gap-2 sm:grid-cols-6 lg:grid-cols-12">
+@@ -462,18 +589,25 @@
+                     ? 'no check-in'
+                     : p.state === 'now'
+                       ? 'this period'
+-                      : 'upcoming'}{p.checkin?.amount ? ` · ${money(p.checkin.amount)}` : ''}"
++                      : 'upcoming'}{p.target != null ? ` · plan ${money(p.target)}` : ''}{p.checkin?.amount
++                ? ` · ${isSavings(g) ? 'saved' : 'paid'} ${money(p.checkin.amount)}`
++                : ''}"
+               disabled={p.state === 'upcoming'}
+               onclick={() => (ci.period = p.start)}
+             >
+               <span class="text-xs font-semibold">{i + 1}</span>
+               <span class="opacity-80">{p.label.replace(/ \d{4}$/, '')}</span>
++              {#if p.target != null}
++                <span class="mt-0.5 text-[11px] font-bold tabular-nums" data-testid="block-amount"
++                  >{money(p.checkin?.amount ?? p.target)}</span
++                >
++              {/if}
+             </button>
+           {/each}
+         </div>
+         <div class="text-muted-foreground mt-3 flex flex-wrap gap-4 text-xs">
+           <span class="flex items-center gap-1"
+-            ><span class="size-3 rounded" style={cellStyle.ontime}></span>On time</span
++            ><span class="size-3 rounded" style={cellStyle.ontime}></span>{isSavings(g) ? 'Saved' : 'On time'}</span
+           >
+           <span class="flex items-center gap-1"><span class="size-3 rounded" style={cellStyle.late}></span>Late</span>
+           <span class="flex items-center gap-1"
+@@ -481,6 +615,55 @@
+           >
+           <span class="flex items-center gap-1"><span class="size-3 rounded" style={cellStyle.now}></span>Now</span>
+         </div>
++        {#if planOpen && isSavings(g)}
++          <div class="mt-5 space-y-3 rounded-xl border p-4" data-testid="plan-editor">
++            <div class="flex flex-wrap items-end gap-3">
++              <label class="space-y-1 text-xs">
++                <span class="text-muted-foreground">Total to save</span>
++                <Input
++                  type="number"
++                  min="1"
++                  value={planTotal}
++                  oninput={(e) => setTotal((e.currentTarget as HTMLInputElement).value)}
++                />
++              </label>
++              <p class="text-muted-foreground pb-2 text-xs">
++                Change the total and the {g.cadence === 'weekly' ? 'weeks' : 'months'} ahead adjust. Change one {g.cadence ===
++                'weekly'
++                  ? 'week'
++                  : 'month'} and the ones you haven't touched make up the difference. {g.cadence === 'weekly'
++                  ? 'Weeks'
++                  : 'Months'} you already checked in stay as they are.
++              </p>
++            </div>
++            <div class="grid grid-cols-3 gap-2 sm:grid-cols-4 lg:grid-cols-6">
++              {#each sum.ps as p, i (p.start)}
++                <label class="space-y-1 text-xs">
++                  <span class="text-muted-foreground">{p.label}</span>
++                  <Input
++                    type="number"
++                    min="0"
++                    step="0.01"
++                    value={planDraft[i]}
++                    disabled={planLocked.has(i)}
++                    title={planLocked.has(i) ? 'Already checked in' : undefined}
++                    oninput={(e) => setPeriod(i, (e.currentTarget as HTMLInputElement).value)}
++                  />
++                </label>
++              {/each}
++            </div>
++            <div class="flex flex-wrap items-center gap-3">
++              <button
++                class="rounded-md px-4 py-2 text-sm font-medium"
++                style={primary}
++                onclick={() => savePlan(g)}
++                disabled={busy || !(Number(planTotal) > 0)}>Save amounts</button
++              >
++              <Button variant="ghost" size="sm" onclick={resetPlan}>Split the rest evenly</Button>
++              <span class="text-muted-foreground text-xs">Adds up to {money(planSum)}</span>
++            </div>
++          </div>
++        {/if}
+       </Card.Content>
+     </Card.Root>
+ 
+@@ -501,14 +684,22 @@
+             <button
+               class="rounded-md border px-3 py-2 text-sm"
+               style={ci.onTime ? 'border-color:var(--primary);box-shadow:0 0 0 1px var(--primary)' : ''}
+-              onclick={() => (ci.onTime = true)}>Paid on time</button
++              onclick={() => (ci.onTime = true)}>{isSavings(g) ? 'Put it away' : 'Paid on time'}</button
+             >
+             <button
+               class="rounded-md border px-3 py-2 text-sm"
+               style={!ci.onTime ? 'border-color:#d97706;box-shadow:0 0 0 1px #d97706' : ''}
+-              onclick={() => (ci.onTime = false)}>Late or missed</button
++              onclick={() => (ci.onTime = false)}>{isSavings(g) ? 'Short or missed' : 'Late or missed'}</button
+             >
+           </div>
++          {#if isSavings(g)}
++            <Input
++              type="number"
++              min="0"
++              placeholder={ciTarget != null ? `Amount saved (plan ${money(ciTarget)})` : 'Amount saved'}
++              bind:value={ci.amount}
++            />
++          {/if}
+           {#if g.kind === 'loan'}
+             <Input
+               type="number"
+-- 
+2.43.0
+

@@ -1,0 +1,1246 @@
+From 25833f2eb3729b144500de6143c24d6fdc9ac67e Mon Sep 17 00:00:00 2001
+From: Scrybe Solutions <dev@scrybesolutions.com>
+Date: Sun, 8 Nov 2026 20:37:26 -0800
+Subject: [PATCH] Scrybe: My Goals (personal goals, sub-goals, check-ins)
+
+- Templates: graduate a secured card, pay off a loan (amount, term, payment,
+  optional pay-it-off-sooner target), or a custom monthly/weekly goal
+- Per-goal dashboard: key numbers, month-by-month grid, streak, projected
+  payoff date and months early, sub-goals that check themselves off
+- Check-ins per period (on time or late, amount paid, note), editable
+- Timeline-ended prompt (mark complete or add months); secured card goal
+  offers to log 'Six on-time payments' on the Credit Journey
+- Private to the participant; text fields refuse account numbers and SSNs
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KvbYiLx83QyswKKtxCWAHs
+---
+ apps/api/src/routes/scrybe/goals.ts           | 261 ++++++++
+ apps/api/src/routes/scrybe/index.ts           |   3 +
+ .../src/lib/features/scrybe/goals.ts          | 184 ++++++
+ .../src/lib/features/scrybe/my-goals.svelte   | 598 ++++++++++++++++++
+ .../features/scrybe/ui/choice-cards.svelte    |   7 +-
+ .../features/ui/navigation/lms-navigation.ts  |   8 +-
+ .../src/lib/utils/translations/en.json        |   3 +-
+ .../src/routes/(app)/lms/goals/+page.svelte   |  22 +
+ packages/utils/src/lms/lms-destinations.ts    |   8 +
+ 9 files changed, 1090 insertions(+), 4 deletions(-)
+ create mode 100644 apps/api/src/routes/scrybe/goals.ts
+ create mode 100644 apps/dashboard/src/lib/features/scrybe/goals.ts
+ create mode 100644 apps/dashboard/src/lib/features/scrybe/my-goals.svelte
+ create mode 100644 apps/dashboard/src/routes/(app)/lms/goals/+page.svelte
+
+diff --git a/apps/api/src/routes/scrybe/goals.ts b/apps/api/src/routes/scrybe/goals.ts
+new file mode 100644
+index 0000000..36afc44
+--- /dev/null
++++ b/apps/api/src/routes/scrybe/goals.ts
+@@ -0,0 +1,261 @@
++/**
++ * Scrybe My Goals: personal credit and money goals with sub-goals and check-ins.
++ *
++ * Goals are private to the participant who creates them. Text fields refuse account numbers,
++ * SSNs, phones and emails (same check as the dispute letters).
++ *
++ *  GET    /scrybe/goals                     Your goals with sub-goals and check-ins
++ *  POST   /scrybe/goals                     Create a goal (with optional starting sub-goals)
++ *  PATCH  /scrybe/goals/:id                 Edit title, target, payment, status
++ *  DELETE /scrybe/goals/:id                 Delete one of your goals
++ *  POST   /scrybe/goals/:id/subgoals        Add a sub-goal
++ *  PATCH  /scrybe/goals/subgoals/:sid       Mark a sub-goal done or not done
++ *  DELETE /scrybe/goals/subgoals/:sid       Remove a sub-goal
++ *  POST   /scrybe/goals/:id/checkins        Log a check-in (one per period)
++ *  DELETE /scrybe/goals/checkins/:cid       Remove a check-in
++ */
++import { z } from 'zod';
++import { sql } from 'drizzle-orm';
++import { zValidator } from '@hono/zod-validator';
++import { db } from '@cio/db/drizzle';
++import { piiInText } from '@cio/utils/scrybe';
++import { Hono } from '@api/utils/hono';
++import { authMiddleware } from '@api/middlewares/auth';
++import { orgMemberMiddleware } from '@api/middlewares/org-member';
++
++const rows = <T>(r: unknown) => ((r as { rows?: T[] }).rows ?? (r as T[])) as T[];
++
++let ready: Promise<void> | null = null;
++function ensureTables() {
++  ready ??= (async () => {
++    await db.execute(sql`
++      create table if not exists scrybe_goal (
++        id uuid primary key default gen_random_uuid(),
++        organization_id uuid not null,
++        profile_id uuid not null,
++        kind text not null check (kind in ('card','loan','custom')),
++        title text not null,
++        start_date date not null default current_date,
++        target_months int not null check (target_months between 1 and 120),
++        cadence text not null default 'monthly' check (cadence in ('monthly','weekly')),
++        amount numeric(12,2),
++        monthly_payment numeric(12,2),
++        status text not null default 'active' check (status in ('active','done','archived')),
++        created_at timestamptz not null default now(),
++        completed_at timestamptz
++      )`);
++    await db.execute(sql`
++      create table if not exists scrybe_goal_subgoal (
++        id uuid primary key default gen_random_uuid(),
++        goal_id uuid not null references scrybe_goal(id) on delete cascade,
++        title text not null,
++        target_date date,
++        target_count int,
++        target_months int,
++        done_at timestamptz,
++        sort int not null default 0
++      )`);
++    await db.execute(sql`
++      create table if not exists scrybe_goal_checkin (
++        id uuid primary key default gen_random_uuid(),
++        goal_id uuid not null references scrybe_goal(id) on delete cascade,
++        period date not null,
++        on_time boolean not null default true,
++        amount numeric(12,2),
++        note text,
++        created_at timestamptz not null default now(),
++        unique (goal_id, period)
++      )`);
++  })();
++  return ready;
++}
++
++const valid = <T extends z.ZodTypeAny>(schema: T) =>
++  zValidator('json', schema, (r, c) => {
++    if (!r.success) return c.json({ success: false, error: r.error.issues[0]?.message ?? 'Check the form' }, 400);
++  });
++
++const text = (max: number) =>
++  z
++    .string()
++    .trim()
++    .max(max)
++    .refine((v) => !piiInText(v).length, 'Leave out account numbers, SSNs, phone numbers and emails');
++const money = z.number().min(0).max(10_000_000);
++const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use a date like 2026-11-01');
++
++const ZSub = z.object({
++  title: text(120).pipe(z.string().min(1)),
++  targetDate: day.optional(),
++  targetCount: z.number().int().min(1).max(600).optional(),
++  targetMonths: z.number().int().min(1).max(120).optional()
++});
++const ZGoal = z.object({
++  kind: z.enum(['card', 'loan', 'custom']),
++  title: text(120).pipe(z.string().min(2)),
++  startDate: day.optional(),
++  targetMonths: z.number().int().min(1).max(120),
++  cadence: z.enum(['monthly', 'weekly']).default('monthly'),
++  amount: money.optional(),
++  monthlyPayment: money.optional(),
++  subgoals: z.array(ZSub).max(12).default([])
++});
++const ZGoalPatch = z.object({
++  title: text(120).pipe(z.string().min(2)).optional(),
++  targetMonths: z.number().int().min(1).max(120).optional(),
++  monthlyPayment: money.nullable().optional(),
++  status: z.enum(['active', 'done', 'archived']).optional()
++});
++const ZCheckin = z.object({
++  period: day,
++  onTime: z.boolean().default(true),
++  amount: money.optional(),
++  note: text(300).optional()
++});
++
++const who = (c: { get: (k: never) => unknown; req: { header: (k: string) => string | undefined } }) => ({
++  orgId: c.req.header('cio-org-id')!,
++  userId: (c.get('user' as never) as { id: string }).id
++});
++
++/** The goal, only if it belongs to this person in this org. */
++async function ownGoal(id: string, orgId: string, userId: string) {
++  const [g] = rows<{ id: string }>(
++    await db.execute(sql`
++      select id from scrybe_goal where id = ${id} and organization_id = ${orgId} and profile_id = ${userId}`)
++  );
++  return g;
++}
++const uuid = z.string().uuid();
++
++export const goalsRouter = new Hono()
++  .get('/goals', authMiddleware, orgMemberMiddleware, async (c) => {
++    await ensureTables();
++    const { orgId, userId } = who(c);
++    const goals = rows<Record<string, unknown>>(
++      await db.execute(sql`
++        select g.id, g.kind, g.title, g.start_date as "startDate", g.target_months as "targetMonths", g.cadence,
++               g.amount::float as amount, g.monthly_payment::float as "monthlyPayment", g.status,
++               g.created_at as "createdAt", g.completed_at as "completedAt",
++               coalesce((select json_agg(json_build_object('id', s.id, 'title', s.title, 'targetDate', s.target_date,
++                   'targetCount', s.target_count, 'targetMonths', s.target_months, 'doneAt', s.done_at) order by s.sort, s.target_date)
++                 from scrybe_goal_subgoal s where s.goal_id = g.id), '[]') as subgoals,
++               coalesce((select json_agg(json_build_object('id', k.id, 'period', k.period, 'onTime', k.on_time,
++                   'amount', k.amount::float, 'note', k.note) order by k.period)
++                 from scrybe_goal_checkin k where k.goal_id = g.id), '[]') as checkins
++        from scrybe_goal g
++        where g.organization_id = ${orgId} and g.profile_id = ${userId} and g.status <> 'archived'
++        order by g.status = 'done', g.created_at desc`)
++    );
++    return c.json({ success: true, data: goals });
++  })
++  .post('/goals', authMiddleware, orgMemberMiddleware, valid(ZGoal), async (c) => {
++    await ensureTables();
++    const { orgId, userId } = who(c);
++    const b = c.req.valid('json');
++    if (b.kind === 'loan' && !b.amount) return c.json({ success: false, error: 'Enter the loan amount' }, 400);
++    const [g] = rows<{ id: string }>(
++      await db.execute(sql`
++        insert into scrybe_goal (organization_id, profile_id, kind, title, start_date, target_months, cadence, amount, monthly_payment)
++        values (${orgId}, ${userId}, ${b.kind}, ${b.title}, ${b.startDate ?? sql`current_date`}, ${b.targetMonths},
++                ${b.cadence}, ${b.amount ?? null}, ${b.monthlyPayment ?? null})
++        returning id`)
++    );
++    for (const [i, s] of b.subgoals.entries()) {
++      await db.execute(sql`
++        insert into scrybe_goal_subgoal (goal_id, title, target_date, target_count, target_months, sort)
++        values (${g.id}, ${s.title}, ${s.targetDate ?? null}, ${s.targetCount ?? null}, ${s.targetMonths ?? null}, ${i})`);
++    }
++    return c.json({ success: true, data: { id: g.id } }, 201);
++  })
++  .patch('/goals/:id', authMiddleware, orgMemberMiddleware, valid(ZGoalPatch), async (c) => {
++    await ensureTables();
++    const { orgId, userId } = who(c);
++    const id = c.req.param('id');
++    if (!uuid.safeParse(id).success || !(await ownGoal(id, orgId, userId)))
++      return c.json({ success: false, error: 'Not found' }, 404);
++    const b = c.req.valid('json');
++    await db.execute(sql`
++      update scrybe_goal set
++        title = coalesce(${b.title ?? null}, title),
++        target_months = coalesce(${b.targetMonths ?? null}, target_months),
++        monthly_payment = ${b.monthlyPayment === undefined ? sql`monthly_payment` : b.monthlyPayment},
++        status = coalesce(${b.status ?? null}, status),
++        completed_at = case when ${b.status ?? null} = 'done' then now() when ${b.status ?? null} = 'active' then null else completed_at end
++      where id = ${id}`);
++    return c.json({ success: true, data: null });
++  })
++  .delete('/goals/:id', authMiddleware, orgMemberMiddleware, async (c) => {
++    await ensureTables();
++    const { orgId, userId } = who(c);
++    const id = c.req.param('id');
++    if (!uuid.safeParse(id).success) return c.json({ success: false, error: 'Not found' }, 404);
++    await db.execute(sql`
++      delete from scrybe_goal where id = ${id} and organization_id = ${orgId} and profile_id = ${userId}`);
++    return c.json({ success: true, data: null });
++  })
++  .post('/goals/:id/subgoals', authMiddleware, orgMemberMiddleware, valid(ZSub), async (c) => {
++    await ensureTables();
++    const { orgId, userId } = who(c);
++    const id = c.req.param('id');
++    if (!uuid.safeParse(id).success || !(await ownGoal(id, orgId, userId)))
++      return c.json({ success: false, error: 'Not found' }, 404);
++    const s = c.req.valid('json');
++    await db.execute(sql`
++      insert into scrybe_goal_subgoal (goal_id, title, target_date, target_count, target_months, sort)
++      values (${id}, ${s.title}, ${s.targetDate ?? null}, ${s.targetCount ?? null}, ${s.targetMonths ?? null},
++              (select coalesce(max(sort),0)+1 from scrybe_goal_subgoal where goal_id = ${id}))`);
++    return c.json({ success: true, data: null }, 201);
++  })
++  .patch(
++    '/goals/subgoals/:sid',
++    authMiddleware,
++    orgMemberMiddleware,
++    valid(z.object({ done: z.boolean() })),
++    async (c) => {
++      await ensureTables();
++      const { orgId, userId } = who(c);
++      const sid = c.req.param('sid');
++      if (!uuid.safeParse(sid).success) return c.json({ success: false, error: 'Not found' }, 404);
++      const { done } = c.req.valid('json');
++      await db.execute(sql`
++      update scrybe_goal_subgoal s set done_at = ${done ? sql`now()` : sql`null`}
++      from scrybe_goal g
++      where s.id = ${sid} and g.id = s.goal_id and g.organization_id = ${orgId} and g.profile_id = ${userId}`);
++      return c.json({ success: true, data: null });
++    }
++  )
++  .delete('/goals/subgoals/:sid', authMiddleware, orgMemberMiddleware, async (c) => {
++    await ensureTables();
++    const { orgId, userId } = who(c);
++    const sid = c.req.param('sid');
++    if (!uuid.safeParse(sid).success) return c.json({ success: false, error: 'Not found' }, 404);
++    await db.execute(sql`
++      delete from scrybe_goal_subgoal s using scrybe_goal g
++      where s.id = ${sid} and g.id = s.goal_id and g.organization_id = ${orgId} and g.profile_id = ${userId}`);
++    return c.json({ success: true, data: null });
++  })
++  .post('/goals/:id/checkins', authMiddleware, orgMemberMiddleware, valid(ZCheckin), async (c) => {
++    await ensureTables();
++    const { orgId, userId } = who(c);
++    const id = c.req.param('id');
++    if (!uuid.safeParse(id).success || !(await ownGoal(id, orgId, userId)))
++      return c.json({ success: false, error: 'Not found' }, 404);
++    const b = c.req.valid('json');
++    await db.execute(sql`
++      insert into scrybe_goal_checkin (goal_id, period, on_time, amount, note)
++      values (${id}, ${b.period}, ${b.onTime}, ${b.amount ?? null}, ${b.note || null})
++      on conflict (goal_id, period) do update
++        set on_time = excluded.on_time, amount = excluded.amount, note = excluded.note, created_at = now()`);
++    return c.json({ success: true, data: null }, 201);
++  })
++  .delete('/goals/checkins/:cid', authMiddleware, orgMemberMiddleware, async (c) => {
++    await ensureTables();
++    const { orgId, userId } = who(c);
++    const cid = c.req.param('cid');
++    if (!uuid.safeParse(cid).success) return c.json({ success: false, error: 'Not found' }, 404);
++    await db.execute(sql`
++      delete from scrybe_goal_checkin k using scrybe_goal g
++      where k.id = ${cid} and g.id = k.goal_id and g.organization_id = ${orgId} and g.profile_id = ${userId}`);
++    return c.json({ success: true, data: null });
++  });
+diff --git a/apps/api/src/routes/scrybe/index.ts b/apps/api/src/routes/scrybe/index.ts
+index aa7edef..ec105ac 100644
+--- a/apps/api/src/routes/scrybe/index.ts
++++ b/apps/api/src/routes/scrybe/index.ts
+@@ -10,6 +10,7 @@
+  *  POST /scrybe/wix/:siteName/enroll   Wix "Send HTTP request" -> course invite email (x-scrybe-key header)
+  *  /scrybe/wix-sync               Admin: outgoing events to a Wix automation (see wix-sync.ts)
+  *  /scrybe/disputes                Dispute Helper letter records, no PII (see disputes.ts)
++ *  /scrybe/goals                   My Goals: personal goals, sub-goals, check-ins (see goals.ts)
+  *
+  * Data model for credit tracking follows the goal -> progress note -> report
+  * pattern from KoNote (MIT, github.com/LogicalOutcomes/konote).
+@@ -27,6 +28,7 @@ import { createStudentInvite } from '@api/services/course/invite';
+ import { piiInText } from '@cio/utils/scrybe';
+ import { startWixSync, wixSyncRouter } from './wix-sync';
+ import { disputesRouter } from './disputes';
++import { goalsRouter } from './goals';
+ 
+ startWixSync();
+ 
+@@ -139,6 +141,7 @@ function wixKeyOk(given: string | undefined) {
+ export const scrybeRouter = new Hono()
+   .route('/wix-sync', wixSyncRouter)
+   .route('/', disputesRouter)
++  .route('/', goalsRouter)
+   .get('/directory', authMiddleware, orgMemberMiddleware, async (c) => {
+     await ensureTables();
+     const orgId = c.req.header('cio-org-id')!;
+diff --git a/apps/dashboard/src/lib/features/scrybe/goals.ts b/apps/dashboard/src/lib/features/scrybe/goals.ts
+new file mode 100644
+index 0000000..a4d0eb9
+--- /dev/null
++++ b/apps/dashboard/src/lib/features/scrybe/goals.ts
+@@ -0,0 +1,184 @@
++// My Goals: templates and the math behind each goal's dashboard. Runs in the browser.
++
++export type GoalKind = 'card' | 'loan' | 'custom';
++export type SubGoal = {
++  id: string;
++  title: string;
++  targetDate: string | null;
++  targetCount: number | null; // card/custom: on-time check-ins needed. loan: percent of the loan paid.
++  targetMonths: number | null; // loan: pay off within this many months from the start
++  doneAt: string | null;
++};
++export type CheckIn = { id: string; period: string; onTime: boolean; amount: number | null; note: string | null };
++export type Goal = {
++  id: string;
++  kind: GoalKind;
++  title: string;
++  startDate: string;
++  targetMonths: number;
++  cadence: 'monthly' | 'weekly';
++  amount: number | null;
++  monthlyPayment: number | null;
++  status: 'active' | 'done' | 'archived';
++  subgoals: SubGoal[];
++  checkins: CheckIn[];
++};
++
++export const KIND_LABEL: Record<GoalKind, string> = {
++  card: 'Secured card',
++  loan: 'Loan payoff',
++  custom: 'My own goal'
++};
++
++const iso = (d: Date) =>
++  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
++export const parse = (s: string) => new Date(s.slice(0, 10) + 'T00:00:00');
++export const addMonths = (s: string, n: number) => {
++  const d = parse(s);
++  d.setMonth(d.getMonth() + n);
++  return iso(d);
++};
++export const todayIso = () => iso(new Date());
++export const money = (n: number | null | undefined) =>
++  n == null ? '$0' : n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
++export const monthYear = (s: string) => parse(s).toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
++export const shortDate = (s: string) => parse(s).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
++
++/** Starting sub-goals for each template. */
++export function templateSubgoals(kind: GoalKind, months: number, start: string, payoffMonths?: number) {
++  if (kind === 'card')
++    return [
++      { title: '3 on-time payments', targetCount: 3 },
++      { title: `${months} on-time payments`, targetCount: months },
++      { title: 'Keep my balance under 30% of the limit' },
++      { title: 'Ask the card company about graduating', targetDate: addMonths(start, months) }
++    ];
++  if (kind === 'loan') {
++    const subs: { title: string; targetCount?: number; targetMonths?: number }[] = [
++      { title: '25% paid off', targetCount: 25 },
++      { title: 'Halfway paid off', targetCount: 50 },
++      { title: 'Fully paid off', targetCount: 100 }
++    ];
++    if (payoffMonths && payoffMonths < months)
++      subs.splice(2, 0, {
++        title: `Pay it off in ${payoffMonths} months instead of ${months}`,
++        targetMonths: payoffMonths
++      });
++    return subs;
++  }
++  return [];
++}
++
++export type Period = {
++  start: string;
++  label: string;
++  state: 'ontime' | 'late' | 'missed' | 'now' | 'upcoming';
++  checkin?: CheckIn;
++};
++
++/** Every check-in period for the goal, with its status. */
++export function periods(g: Goal): Period[] {
++  const weekly = g.cadence === 'weekly';
++  const count = weekly ? Math.round((g.targetMonths * 52) / 12) : g.targetMonths;
++  const today = todayIso();
++  const out: Period[] = [];
++  for (let i = 0; i < count; i++) {
++    let start: string;
++    let end: string;
++    if (weekly) {
++      const d = parse(g.startDate);
++      d.setDate(d.getDate() + i * 7);
++      start = iso(d);
++      d.setDate(d.getDate() + 7);
++      end = iso(d);
++    } else {
++      start = addMonths(g.startDate, i);
++      end = addMonths(g.startDate, i + 1);
++    }
++    const checkin = g.checkins.find((c) => c.period.slice(0, 10) === start);
++    const state: Period['state'] = checkin
++      ? checkin.onTime
++        ? 'ontime'
++        : 'late'
++      : end <= today
++        ? 'missed'
++        : start <= today
++          ? 'now'
++          : 'upcoming';
++    out.push({ start, label: weekly ? shortDate(start) : monthYear(start), state, checkin });
++  }
++  return out;
++}
++
++export function summary(g: Goal) {
++  const ps = periods(g);
++  const onTime = ps.filter((p) => p.state === 'ontime').length;
++  const elapsed = ps.filter((p) => p.state !== 'upcoming').length;
++  let streak = 0;
++  for (let i = ps.length - 1; i >= 0; i--) {
++    if (ps[i].state === 'upcoming' || ps[i].state === 'now') continue;
++    if (ps[i].state === 'ontime') streak++;
++    else break;
++  }
++  const paid = g.checkins.reduce((n, c) => n + (c.amount ?? 0), 0);
++  const total = g.amount ?? 0;
++  const remaining = Math.max(0, total - paid);
++  const pctPaid = total ? Math.min(100, (paid / total) * 100) : 0;
++  const paidMonths = g.checkins.filter((c) => (c.amount ?? 0) > 0).length;
++  const pace = paidMonths ? paid / paidMonths : (g.monthlyPayment ?? 0);
++  const monthsLeft = pace > 0 ? Math.ceil(remaining / pace) : null;
++  const lastPaid = g.checkins.length ? g.checkins[g.checkins.length - 1].period : g.startDate;
++  const projected = remaining === 0 && total ? lastPaid : monthsLeft != null ? addMonths(lastPaid, monthsLeft) : null;
++  const termEnd = addMonths(g.startDate, g.targetMonths);
++  const monthsEarly =
++    projected != null
++      ? (parse(termEnd).getFullYear() - parse(projected).getFullYear()) * 12 +
++        (parse(termEnd).getMonth() - parse(projected).getMonth())
++      : null;
++  const pct = g.kind === 'loan' ? pctPaid : ps.length ? (onTime / ps.length) * 100 : 0;
++  const next = ps.find((p) => p.state === 'now' || p.state === 'missed') ?? ps.find((p) => p.state === 'upcoming');
++  return { ps, onTime, elapsed, streak, paid, total, remaining, pct, projected, termEnd, monthsEarly, pace, next };
++}
++
++export type SubStatus = { label: string; tone: 'done' | 'ok' | 'behind' | 'neutral'; hint?: string };
++
++/** Where a sub-goal stands, from the check-ins (auto) or from being marked done (manual). */
++export function subStatus(g: Goal, s: SubGoal): SubStatus {
++  const sum = summary(g);
++  if (s.doneAt) return { label: 'Done', tone: 'done' };
++  if (s.targetCount != null) {
++    if (g.kind === 'loan') {
++      return sum.pct >= s.targetCount
++        ? { label: 'Done', tone: 'done' }
++        : { label: `${Math.round(sum.pct)}% of ${s.targetCount}%`, tone: 'neutral' };
++    }
++    return sum.onTime >= s.targetCount
++      ? { label: 'Done', tone: 'done' }
++      : { label: `${sum.onTime} of ${s.targetCount}`, tone: 'neutral' };
++  }
++  if (s.targetMonths != null && g.kind === 'loan') {
++    const deadline = addMonths(g.startDate, s.targetMonths);
++    const monthsToGo = Math.max(
++      1,
++      (parse(deadline).getFullYear() - new Date().getFullYear()) * 12 +
++        (parse(deadline).getMonth() - new Date().getMonth())
++    );
++    const need = sum.remaining / monthsToGo;
++    if (sum.remaining === 0) return { label: 'Done', tone: 'done' };
++    const onTrack = sum.projected != null && sum.projected <= deadline;
++    return {
++      label: onTrack ? 'On track' : 'Behind',
++      tone: onTrack ? 'ok' : 'behind',
++      hint: `Pay about ${money(Math.ceil(need))} a month to finish by ${monthYear(deadline)}`
++    };
++  }
++  if (s.targetDate) {
++    return s.targetDate < todayIso()
++      ? { label: `Was due ${shortDate(s.targetDate)}`, tone: 'behind' }
++      : { label: `By ${monthYear(s.targetDate)}`, tone: 'neutral' };
++  }
++  return { label: 'To do', tone: 'neutral' };
++}
++
++/** A sub-goal counts as done if it was marked done or the numbers reached it. */
++export const subDone = (g: Goal, s: SubGoal) => subStatus(g, s).tone === 'done';
+diff --git a/apps/dashboard/src/lib/features/scrybe/my-goals.svelte b/apps/dashboard/src/lib/features/scrybe/my-goals.svelte
+new file mode 100644
+index 0000000..3673d3b
+--- /dev/null
++++ b/apps/dashboard/src/lib/features/scrybe/my-goals.svelte
+@@ -0,0 +1,598 @@
++<script lang="ts">
++  import * as Card from '@cio/ui/base/card';
++  import { Button } from '@cio/ui/base/button';
++  import { Input } from '@cio/ui/base/input';
++  import { currentOrg } from '$lib/utils/store/org';
++  import { scrybeApi } from './api';
++  import ChoiceCards from './ui/choice-cards.svelte';
++  import {
++    KIND_LABEL,
++    templateSubgoals,
++    summary,
++    subStatus,
++    money,
++    monthYear,
++    shortDate,
++    todayIso,
++    type Goal,
++    type GoalKind
++  } from './goals';
++
++  const field = 'w-full rounded-md border bg-transparent px-3 py-2 text-sm';
++  const primary = 'background:var(--primary);color:var(--primary-foreground)';
++
++  let goals: Goal[] = $state([]);
++  let selectedId = $state('');
++  let msg = $state('');
++  let busy = $state(false);
++  const selected = $derived(goals.find((g) => g.id === selectedId) ?? goals[0]);
++  const sum = $derived(selected ? summary(selected) : null);
++
++  async function load() {
++    goals = await scrybeApi<Goal[]>('/goals');
++    if (!goals.find((g) => g.id === selectedId)) selectedId = goals[0]?.id ?? '';
++    creating = creating || !goals.length;
++  }
++  let loadedFor = '';
++  $effect(() => {
++    const id = $currentOrg?.id;
++    if (id && id !== loadedFor) {
++      loadedFor = id;
++      load().catch((e) => (msg = e.message));
++    }
++  });
++
++  async function act(fn: () => Promise<unknown>, ok = '') {
++    busy = true;
++    msg = '';
++    try {
++      await fn();
++      await load();
++      msg = ok;
++    } catch (e) {
++      msg = (e as Error).message;
++    } finally {
++      busy = false;
++    }
++  }
++
++  // ---------- New goal ----------
++  let creating = $state(false);
++  const TEMPLATES = [
++    {
++      value: 'card',
++      icon: 'card',
++      label: 'Graduate a secured card',
++      help: 'Make on-time payments each month until the card company returns your deposit or upgrades the card.'
++    },
++    {
++      value: 'loan',
++      icon: 'cash',
++      label: 'Pay off a loan',
++      help: 'Track a loan like $2,000 over 48 months, and set a goal to pay it off sooner.'
++    },
++    {
++      value: 'custom',
++      icon: 'flag',
++      label: 'My own goal',
++      help: 'Anything you want to check in on monthly or weekly, like saving or on-time rent.'
++    }
++  ] as const;
++  let draft = $state({
++    kind: '' as GoalKind | '',
++    title: '',
++    startDate: todayIso().slice(0, 8) + '01',
++    months: 6,
++    cadence: 'monthly' as 'monthly' | 'weekly',
++    amount: '',
++    payment: '',
++    payoffMonths: ''
++  });
++  // Sensible defaults each time a different template is picked
++  let lastKind = '';
++  $effect(() => {
++    const k = draft.kind;
++    if (!k || k === lastKind) return;
++    lastKind = k;
++    draft.title = k === 'card' ? 'Graduate my secured card' : k === 'loan' ? 'Pay off my loan' : '';
++    draft.months = k === 'loan' ? 48 : 6;
++  });
++  const suggestedPayment = $derived(
++    draft.kind === 'loan' && Number(draft.amount) && draft.months ? Math.ceil(Number(draft.amount) / draft.months) : 0
++  );
++
++  function createGoal() {
++    if (!draft.kind) return;
++    const payoff = Number(draft.payoffMonths) || undefined;
++    return act(async () => {
++      await scrybeApi('/goals', {
++        method: 'POST',
++        body: JSON.stringify({
++          kind: draft.kind,
++          title: draft.title.trim(),
++          startDate: draft.startDate,
++          targetMonths: Number(draft.months),
++          cadence: draft.kind === 'custom' ? draft.cadence : 'monthly',
++          amount: draft.kind === 'loan' ? Number(draft.amount) || undefined : undefined,
++          monthlyPayment: draft.kind === 'loan' ? Number(draft.payment) || suggestedPayment || undefined : undefined,
++          subgoals: templateSubgoals(draft.kind as GoalKind, Number(draft.months), draft.startDate, payoff)
++        })
++      });
++      creating = false;
++      draft = { ...draft, kind: '', title: '', amount: '', payment: '', payoffMonths: '' };
++      selectedId = '';
++    }, 'Goal created.');
++  }
++
++  // ---------- Check-in ----------
++  let ci = $state({ period: '', onTime: true, amount: '', note: '' });
++  $effect(() => {
++    if (!sum) return;
++    const past = sum.ps.filter((p) => p.state !== 'upcoming');
++    ci.period = sum.next?.start ?? past[past.length - 1]?.start ?? '';
++  });
++  const extend = (g: Goal, months: number) =>
++    act(
++      () =>
++        scrybeApi(`/goals/${g.id}`, {
++          method: 'PATCH',
++          body: JSON.stringify({ targetMonths: g.targetMonths + months })
++        }),
++      `Added ${months} more months.`
++    );
++  const checkinPeriods = $derived(sum ? sum.ps.filter((p) => p.state !== 'upcoming') : []);
++  function saveCheckin() {
++    if (!selected) return;
++    return act(
++      () =>
++        scrybeApi(`/goals/${selected.id}/checkins`, {
++          method: 'POST',
++          body: JSON.stringify({
++            period: ci.period,
++            onTime: ci.onTime,
++            amount: ci.amount ? Number(ci.amount) : undefined,
++            note: ci.note || undefined
++          })
++        }).then(() => (ci = { ...ci, amount: '', note: '' })),
++      'Check-in saved.'
++    );
++  }
++
++  // ---------- Sub-goals ----------
++  let newSub = $state({ title: '', when: '' });
++  function addSub() {
++    if (!selected || !newSub.title.trim()) return;
++    const body: Record<string, unknown> = { title: newSub.title.trim() };
++    if (newSub.when) body.targetDate = newSub.when;
++    return act(
++      () =>
++        scrybeApi(`/goals/${selected.id}/subgoals`, { method: 'POST', body: JSON.stringify(body) }).then(
++          () => (newSub = { title: '', when: '' })
++        ),
++      ''
++    );
++  }
++  const toggleSub = (id: string, done: boolean) =>
++    act(() => scrybeApi(`/goals/subgoals/${id}`, { method: 'PATCH', body: JSON.stringify({ done }) }));
++  const removeSub = (id: string) => act(() => scrybeApi(`/goals/subgoals/${id}`, { method: 'DELETE' }));
++
++  // ---------- Goal actions ----------
++  const markDone = (g: Goal) =>
++    act(
++      () =>
++        scrybeApi(`/goals/${g.id}`, {
++          method: 'PATCH',
++          body: JSON.stringify({ status: g.status === 'done' ? 'active' : 'done' })
++        }),
++      g.status === 'done' ? 'Goal reopened.' : 'Goal complete. Nice work.'
++    );
++  function removeGoal(g: Goal) {
++    if (!window.confirm(`Delete "${g.title}" and all its check-ins?`)) return;
++    return act(() => scrybeApi(`/goals/${g.id}`, { method: 'DELETE' }), 'Goal deleted.');
++  }
++  const logSix = () =>
++    act(
++      () =>
++        scrybeApi('/credit', {
++          method: 'POST',
++          body: JSON.stringify({ kind: 'Six on-time payments', note: 'From My Goals' })
++        }),
++      'Added "Six on-time payments" to your Credit Journey.'
++    );
++
++  const cellStyle: Record<string, string> = {
++    ontime: 'background:var(--primary);color:var(--primary-foreground)',
++    late: 'background:#fde68a;color:#78350f',
++    missed: 'background:transparent;border:1.5px dashed #dc2626;color:#b91c1c',
++    now: 'background:transparent;border:2px solid var(--primary)',
++    upcoming: 'background:var(--muted);color:var(--muted-foreground)'
++  };
++  const toneStyle: Record<string, string> = {
++    done: 'background:color-mix(in oklab, var(--primary) 14%, transparent);color:var(--primary)',
++    ok: 'background:color-mix(in oklab, var(--primary) 14%, transparent);color:var(--primary)',
++    behind: 'background:#fee2e2;color:#b91c1c',
++    neutral: 'background:var(--muted);color:var(--muted-foreground)'
++  };
++</script>
++
++<div class="max-w-5xl space-y-6">
++  <!-- Goal picker -->
++  <div class="flex flex-wrap items-center gap-2">
++    {#each goals as g (g.id)}
++      {@const s = summary(g)}
++      <button
++        class="min-w-[200px] flex-1 rounded-2xl border p-4 text-left transition-colors sm:flex-none"
++        style={selected?.id === g.id && !creating
++          ? 'border-color:var(--primary);box-shadow:0 0 0 1px var(--primary)'
++          : ''}
++        onclick={() => ((selectedId = g.id), (creating = false))}
++      >
++        <div class="text-muted-foreground text-xs">{KIND_LABEL[g.kind]}{g.status === 'done' ? ' · Complete' : ''}</div>
++        <div class="truncate font-semibold">{g.title}</div>
++        <div class="mt-2 h-1.5 w-full overflow-hidden rounded-full" style="background:var(--muted)">
++          <div class="h-full rounded-full" style="width:{Math.max(3, s.pct)}%;background:var(--primary)"></div>
++        </div>
++        <div class="text-muted-foreground mt-1 text-xs">
++          {g.kind === 'loan' ? `${money(s.paid)} of ${money(s.total)}` : `${s.onTime} of ${s.ps.length} on time`}
++        </div>
++      </button>
++    {/each}
++    <button
++      class="rounded-2xl border border-dashed px-5 py-4 text-sm font-medium"
++      style={creating ? 'border-color:var(--primary);color:var(--primary)' : ''}
++      onclick={() => (creating = true)}>+ New goal</button
++    >
++  </div>
++
++  {#if msg}<p class="text-sm">{msg}</p>{/if}
++
++  {#if creating}
++    <Card.Root>
++      <Card.Header>
++        <Card.Title>Set a new goal</Card.Title>
++        <Card.Description>Pick a starting point. You can rename it and change the timeline.</Card.Description>
++      </Card.Header>
++      <Card.Content class="space-y-4">
++        <ChoiceCards options={TEMPLATES} bind:value={draft.kind} name="goal-template" />
++        {#if draft.kind}
++          <div class="grid gap-3 md:grid-cols-2">
++            <label class="space-y-1 text-xs md:col-span-2">
++              <span class="text-muted-foreground">Goal name</span>
++              <Input bind:value={draft.title} placeholder="Name your goal" />
++            </label>
++            <label class="space-y-1 text-xs">
++              <span class="text-muted-foreground">Start date</span>
++              <Input type="date" bind:value={draft.startDate} />
++            </label>
++            <label class="space-y-1 text-xs">
++              <span class="text-muted-foreground"
++                >{draft.kind === 'loan'
++                  ? 'Loan term (months)'
++                  : draft.kind === 'card'
++                    ? 'Months until graduation'
++                    : 'How many months'}</span
++              >
++              <Input type="number" min="1" max="120" bind:value={draft.months} />
++            </label>
++            {#if draft.kind === 'loan'}
++              <label class="space-y-1 text-xs">
++                <span class="text-muted-foreground">Loan amount</span>
++                <Input type="number" min="1" placeholder="2000" bind:value={draft.amount} />
++              </label>
++              <label class="space-y-1 text-xs">
++                <span class="text-muted-foreground">Monthly payment</span>
++                <Input
++                  type="number"
++                  min="1"
++                  placeholder={suggestedPayment ? String(suggestedPayment) : 'From your loan papers'}
++                  bind:value={draft.payment}
++                />
++              </label>
++              <label class="space-y-1 text-xs md:col-span-2">
++                <span class="text-muted-foreground">Want to pay it off sooner? Months you're aiming for (optional)</span
++                >
++                <Input type="number" min="1" placeholder="e.g. 36" bind:value={draft.payoffMonths} />
++              </label>
++              <p class="text-muted-foreground text-xs md:col-span-2">
++                This tracks what you pay toward the amount you borrowed. Interest can make the real balance higher, so
++                check your statement each month.
++              </p>
++            {/if}
++            {#if draft.kind === 'custom'}
++              <label class="space-y-1 text-xs">
++                <span class="text-muted-foreground">Check in</span>
++                <select class={field} bind:value={draft.cadence}>
++                  <option value="monthly">Monthly</option>
++                  <option value="weekly">Weekly</option>
++                </select>
++              </label>
++            {/if}
++          </div>
++          <div class="flex gap-2">
++            <button
++              class="rounded-md px-4 py-2 text-sm font-medium"
++              style={primary}
++              onclick={createGoal}
++              disabled={busy}>Create goal</button
++            >
++            {#if goals.length}<Button variant="ghost" onclick={() => (creating = false)}>Cancel</Button>{/if}
++          </div>
++        {/if}
++      </Card.Content>
++    </Card.Root>
++  {:else if selected && sum}
++    {@const g = selected}
++    <!-- Goal dashboard -->
++    <div class="flex flex-wrap items-start justify-between gap-3">
++      <div>
++        <div class="text-muted-foreground text-xs">{KIND_LABEL[g.kind]}</div>
++        <h2 class="text-2xl font-semibold tracking-tight">{g.title}</h2>
++        <div class="text-muted-foreground text-sm">
++          Started {shortDate(g.startDate)} · {g.targetMonths} months · checking in {g.cadence}
++        </div>
++      </div>
++      <div class="flex gap-2">
++        <Button variant="outline" size="sm" onclick={() => markDone(g)}
++          >{g.status === 'done' ? 'Reopen' : 'Mark complete'}</Button
++        >
++        <Button variant="ghost" size="sm" onclick={() => removeGoal(g)}>Delete</Button>
++      </div>
++    </div>
++
++    <div class="grid gap-4 sm:grid-cols-3">
++      {#if g.kind === 'loan'}
++        <div class="rounded-2xl border p-5">
++          <div class="text-muted-foreground text-sm">Paid so far</div>
++          <div class="text-3xl font-semibold tabular-nums">{money(sum.paid)}</div>
++          <div class="text-muted-foreground text-xs">of {money(sum.total)} ({Math.round(sum.pct)}%)</div>
++          <div class="mt-3 h-2 overflow-hidden rounded-full" style="background:var(--muted)">
++            <div class="h-full rounded-full" style="width:{Math.max(2, sum.pct)}%;background:var(--primary)"></div>
++          </div>
++        </div>
++        <div class="rounded-2xl border p-5">
++          <div class="text-muted-foreground text-sm">Left to pay</div>
++          <div class="text-3xl font-semibold tabular-nums">{money(sum.remaining)}</div>
++          <div class="text-muted-foreground text-xs">
++            {g.monthlyPayment ? `Planned ${money(g.monthlyPayment)} a month` : 'Add payments as you make them'}
++          </div>
++        </div>
++        <div class="rounded-2xl border p-5">
++          <div class="text-muted-foreground text-sm">Paid off by</div>
++          <div class="text-3xl font-semibold">{sum.projected ? monthYear(sum.projected) : '--'}</div>
++          <div class="text-xs" style={sum.monthsEarly && sum.monthsEarly > 0 ? 'color:var(--primary)' : ''}>
++            {#if sum.monthsEarly != null && sum.monthsEarly > 0}
++              {sum.monthsEarly} months early at your pace
++            {:else if sum.monthsEarly != null && sum.monthsEarly < 0}
++              {-sum.monthsEarly} months past the {monthYear(sum.termEnd)} end date
++            {:else}
++              <span class="text-muted-foreground">Loan ends {monthYear(sum.termEnd)}</span>
++            {/if}
++          </div>
++        </div>
++      {:else}
++        <div class="rounded-2xl border p-5">
++          <div class="text-muted-foreground text-sm">On-time check-ins</div>
++          <div class="text-3xl font-semibold tabular-nums">
++            {sum.onTime}<span class="text-muted-foreground text-lg"> / {sum.ps.length}</span>
++          </div>
++          <div class="mt-3 h-2 overflow-hidden rounded-full" style="background:var(--muted)">
++            <div class="h-full rounded-full" style="width:{Math.max(2, sum.pct)}%;background:var(--primary)"></div>
++          </div>
++        </div>
++        <div class="rounded-2xl border p-5">
++          <div class="text-muted-foreground text-sm">Current streak</div>
++          <div class="text-3xl font-semibold tabular-nums">{sum.streak}</div>
++          <div class="text-muted-foreground text-xs">
++            {g.cadence === 'weekly' ? 'weeks' : 'months'} in a row on time
++          </div>
++        </div>
++        <div class="rounded-2xl border p-5">
++          <div class="text-muted-foreground text-sm">{g.kind === 'card' ? 'Graduation check' : 'Goal ends'}</div>
++          <div class="text-3xl font-semibold">{monthYear(sum.termEnd)}</div>
++          <div class="text-muted-foreground text-xs">
++            {sum.ps.length - sum.elapsed}
++            {g.cadence === 'weekly' ? 'weeks' : 'months'} to go
++          </div>
++        </div>
++      {/if}
++    </div>
++
++    {#if g.status === 'active' && sum.elapsed === sum.ps.length}
++      <div
++        class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border p-4"
++        style="border-color:var(--primary)"
++      >
++        <span class="text-sm"><b>This goal's timeline is up.</b> Finished, or need more time?</span>
++        <span class="flex gap-2">
++          <button class="rounded-md px-3 py-1.5 text-sm font-medium" style={primary} onclick={() => markDone(g)}
++            >Mark complete</button
++          >
++          <Button variant="outline" size="sm" onclick={() => extend(g, 3)}>Add 3 more months</Button>
++        </span>
++      </div>
++    {/if}
++
++    {#if g.kind === 'card' && sum.onTime >= 6}
++      <div
++        class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border p-4"
++        style="border-color:var(--primary)"
++      >
++        <span class="text-sm"><b>You hit 6 on-time payments.</b> Add it to your Credit Journey?</span>
++        <button class="rounded-md px-3 py-1.5 text-sm font-medium" style={primary} onclick={logSix}
++          >Add milestone</button
++        >
++      </div>
++    {/if}
++
++    <!-- Calendar -->
++    <Card.Root>
++      <Card.Header>
++        <Card.Title>{g.cadence === 'weekly' ? 'Week by week' : 'Month by month'}</Card.Title>
++        <Card.Description
++          >Tap a past or current {g.cadence === 'weekly' ? 'week' : 'month'} to check in.</Card.Description
++        >
++      </Card.Header>
++      <Card.Content>
++        <div class="grid grid-cols-4 gap-2 sm:grid-cols-6 lg:grid-cols-12">
++          {#each sum.ps as p, i (p.start)}
++            <button
++              class="flex aspect-square flex-col items-center justify-center rounded-lg text-[10px] leading-tight font-medium"
++              style={cellStyle[p.state]}
++              title="{p.label}: {p.state === 'ontime'
++                ? 'on time'
++                : p.state === 'late'
++                  ? 'late'
++                  : p.state === 'missed'
++                    ? 'no check-in'
++                    : p.state === 'now'
++                      ? 'this period'
++                      : 'upcoming'}{p.checkin?.amount ? ` · ${money(p.checkin.amount)}` : ''}"
++              disabled={p.state === 'upcoming'}
++              onclick={() => (ci.period = p.start)}
++            >
++              <span class="text-xs font-semibold">{i + 1}</span>
++              <span class="opacity-80">{p.label.replace(/ \d{4}$/, '')}</span>
++            </button>
++          {/each}
++        </div>
++        <div class="text-muted-foreground mt-3 flex flex-wrap gap-4 text-xs">
++          <span class="flex items-center gap-1"
++            ><span class="size-3 rounded" style={cellStyle.ontime}></span>On time</span
++          >
++          <span class="flex items-center gap-1"><span class="size-3 rounded" style={cellStyle.late}></span>Late</span>
++          <span class="flex items-center gap-1"
++            ><span class="size-3 rounded" style={cellStyle.missed}></span>No check-in</span
++          >
++          <span class="flex items-center gap-1"><span class="size-3 rounded" style={cellStyle.now}></span>Now</span>
++        </div>
++      </Card.Content>
++    </Card.Root>
++
++    <div class="grid gap-4 lg:grid-cols-5">
++      <!-- Check-in -->
++      <Card.Root class="lg:col-span-2">
++        <Card.Header>
++          <Card.Title>Check in</Card.Title>
++          <Card.Description>How did this {g.cadence === 'weekly' ? 'week' : 'month'} go?</Card.Description>
++        </Card.Header>
++        <Card.Content class="space-y-3">
++          <select class={field} bind:value={ci.period}>
++            {#each checkinPeriods as p (p.start)}
++              <option value={p.start}>{p.label}{p.checkin ? ' (update)' : ''}</option>
++            {/each}
++          </select>
++          <div class="grid grid-cols-2 gap-2">
++            <button
++              class="rounded-md border px-3 py-2 text-sm"
++              style={ci.onTime ? 'border-color:var(--primary);box-shadow:0 0 0 1px var(--primary)' : ''}
++              onclick={() => (ci.onTime = true)}>Paid on time</button
++            >
++            <button
++              class="rounded-md border px-3 py-2 text-sm"
++              style={!ci.onTime ? 'border-color:#d97706;box-shadow:0 0 0 1px #d97706' : ''}
++              onclick={() => (ci.onTime = false)}>Late or missed</button
++            >
++          </div>
++          {#if g.kind === 'loan'}
++            <Input
++              type="number"
++              min="0"
++              placeholder={g.monthlyPayment ? `Amount paid (planned ${g.monthlyPayment})` : 'Amount paid'}
++              bind:value={ci.amount}
++            />
++          {/if}
++          <Input placeholder="Note (optional)" bind:value={ci.note} />
++          <button
++            class="rounded-md px-4 py-2 text-sm font-medium"
++            style={primary}
++            onclick={saveCheckin}
++            disabled={busy || !ci.period}>Save check-in</button
++          >
++        </Card.Content>
++      </Card.Root>
++
++      <!-- Sub-goals -->
++      <Card.Root class="lg:col-span-3">
++        <Card.Header>
++          <Card.Title>Sub-goals</Card.Title>
++          <Card.Description
++            >Smaller wins inside this goal. Some check themselves off as you log check-ins.</Card.Description
++          >
++        </Card.Header>
++        <Card.Content class="space-y-2">
++          {#each g.subgoals as s (s.id)}
++            {@const st = subStatus(g, s)}
++            <div class="flex items-start gap-3 rounded-xl border p-3">
++              <button
++                class="mt-0.5 grid size-5 shrink-0 place-items-center rounded-full border-2"
++                style={st.tone === 'done'
++                  ? 'background:var(--primary);border-color:var(--primary);color:var(--primary-foreground)'
++                  : 'border-color:var(--border)'}
++                aria-label={s.doneAt ? 'Mark not done' : 'Mark done'}
++                onclick={() => toggleSub(s.id, !s.doneAt)}
++              >
++                {#if st.tone === 'done'}<svg
++                    viewBox="0 0 24 24"
++                    class="size-3"
++                    fill="none"
++                    stroke="currentColor"
++                    stroke-width="3"><path d="M5 12l5 5L20 7" /></svg
++                  >{/if}
++              </button>
++              <div class="min-w-0 flex-1">
++                <div
++                  class="text-sm font-medium"
++                  style={st.tone === 'done' ? 'color:var(--muted-foreground);text-decoration:line-through' : ''}
++                >
++                  {s.title}
++                </div>
++                {#if st.hint}<div class="text-muted-foreground text-xs">{st.hint}</div>{/if}
++              </div>
++              <span class="shrink-0 rounded-full px-2 py-0.5 text-xs font-medium" style={toneStyle[st.tone]}
++                >{st.label}</span
++              >
++              <button
++                class="text-muted-foreground shrink-0 text-xs"
++                aria-label="Remove sub-goal"
++                onclick={() => removeSub(s.id)}>✕</button
++              >
++            </div>
++          {:else}
++            <p class="text-muted-foreground text-sm">No sub-goals yet.</p>
++          {/each}
++          <div class="flex flex-wrap gap-2 pt-2">
++            <div class="min-w-[180px] flex-1"><Input placeholder="Add a sub-goal" bind:value={newSub.title} /></div>
++            <div class="w-40"><Input type="date" bind:value={newSub.when} /></div>
++            <Button variant="outline" onclick={addSub} disabled={!newSub.title.trim()}>Add</Button>
++          </div>
++        </Card.Content>
++      </Card.Root>
++    </div>
++
++    {#if g.checkins.length}
++      <Card.Root>
++        <Card.Header><Card.Title>Check-in history</Card.Title></Card.Header>
++        <Card.Content>
++          <ul class="divide-y text-sm">
++            {#each [...g.checkins].reverse() as c (c.id)}
++              <li class="flex items-center justify-between gap-3 py-2">
++                <span>
++                  {g.cadence === 'weekly' ? shortDate(c.period) : monthYear(c.period)}
++                  <span class="text-muted-foreground"
++                    >· {c.onTime ? 'on time' : 'late or missed'}{c.note ? ` · ${c.note}` : ''}</span
++                  >
++                </span>
++                <span class="flex items-center gap-3">
++                  {#if c.amount}<span class="tabular-nums">{money(c.amount)}</span>{/if}
++                </span>
++              </li>
++            {/each}
++          </ul>
++        </Card.Content>
++      </Card.Root>
++    {/if}
++    <p class="text-muted-foreground text-xs">
++      Your goals are private to you. Program staff can't see them. Don't type full account numbers anywhere here.
++    </p>
++  {/if}
++</div>
+diff --git a/apps/dashboard/src/lib/features/scrybe/ui/choice-cards.svelte b/apps/dashboard/src/lib/features/scrybe/ui/choice-cards.svelte
+index 33eed29..374c7e0 100644
+--- a/apps/dashboard/src/lib/features/scrybe/ui/choice-cards.svelte
++++ b/apps/dashboard/src/lib/features/scrybe/ui/choice-cards.svelte
+@@ -1,11 +1,14 @@
+ <!-- Selectable cards with icon, title, description and radio. Style adapted from 21st.dev "Radio Group with Plan Cards" (ShadcnSpace). -->
+ <script lang="ts">
+-  type Opt = { value: string; label: string; help: string; icon: 'lock' | 'eye' | 'chart' };
++  type Opt = { value: string; label: string; help: string; icon: 'lock' | 'eye' | 'chart' | 'card' | 'cash' | 'flag' };
+   let { options, value = $bindable(), name }: { options: readonly Opt[]; value: string; name: string } = $props();
+   const ICON: Record<Opt['icon'], string> = {
+     lock: 'M7 11V7a5 5 0 0110 0v4M5 11h14v10H5z',
+     eye: 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12zm10 3a3 3 0 100-6 3 3 0 000 6z',
+-    chart: 'M4 20V10m6 10V4m6 16v-7m4 7H2'
++    chart: 'M4 20V10m6 10V4m6 16v-7m4 7H2',
++    card: 'M3 6h18v12H3zM3 10h18M7 15h4',
++    cash: 'M3 7h18v10H3zM12 15a3 3 0 100-6 3 3 0 000 6zM6 10v4M18 10v4',
++    flag: 'M5 21V4m0 0h11l-2 4 2 4H5'
+   };
+ </script>
+ 
+diff --git a/apps/dashboard/src/lib/features/ui/navigation/lms-navigation.ts b/apps/dashboard/src/lib/features/ui/navigation/lms-navigation.ts
+index fb7d039..d70276d 100644
+--- a/apps/dashboard/src/lib/features/ui/navigation/lms-navigation.ts
++++ b/apps/dashboard/src/lib/features/ui/navigation/lms-navigation.ts
+@@ -9,7 +9,8 @@ import {
+   SettingsIcon,
+   PeopleIcon,
+   ChartColumnIcon,
+-  ShieldCheckIcon
++  ShieldCheckIcon,
++  PathIcon
+ } from '@cio/ui/custom/moving-icons';
+ 
+ import type { AccountOrg } from '$features/app/types';
+@@ -70,6 +71,7 @@ export const LMS_DESTINATION_ICONS: Record<LmsDestinationKey, Component> = {
+   directory: PeopleIcon,
+   credit: ChartColumnIcon,
+   disputes: ShieldCheckIcon,
++  goals: PathIcon,
+   settings: SettingsIcon
+ };
+ 
+@@ -121,6 +123,10 @@ const LMS_NAV_UI_META: Record<LmsDestinationKey, LmsNavUiMeta> = {
+     icon: LMS_DESTINATION_ICONS.disputes,
+     matchPattern: '^/lms/disputes(/.*)?$'
+   },
++  goals: {
++    icon: LMS_DESTINATION_ICONS.goals,
++    matchPattern: '^/lms/goals(/.*)?$'
++  },
+   settings: {
+     icon: LMS_DESTINATION_ICONS.settings,
+     useHashUrl: true,
+diff --git a/apps/dashboard/src/lib/utils/translations/en.json b/apps/dashboard/src/lib/utils/translations/en.json
+index 2601efb..e322c00 100644
+--- a/apps/dashboard/src/lib/utils/translations/en.json
++++ b/apps/dashboard/src/lib/utils/translations/en.json
+@@ -5133,7 +5133,8 @@
+     "cohorts": "Cohorts",
+     "directory": "Directory",
+     "credit": "Credit Journey",
+-    "disputes": "Dispute Helper"
++    "disputes": "Dispute Helper",
++    "goals": "My Goals"
+   },
+   "lms": {
+     "view_landing_page": "Home"
+diff --git a/apps/dashboard/src/routes/(app)/lms/goals/+page.svelte b/apps/dashboard/src/routes/(app)/lms/goals/+page.svelte
+new file mode 100644
+index 0000000..38055c5
+--- /dev/null
++++ b/apps/dashboard/src/routes/(app)/lms/goals/+page.svelte
+@@ -0,0 +1,22 @@
++<script lang="ts">
++  import * as Page from '@cio/ui/base/page';
++  import MyGoals from '$lib/features/scrybe/my-goals.svelte';
++</script>
++
++<svelte:head><title>My Goals - Scrybe Academy</title></svelte:head>
++
++<Page.Root class="w-full">
++  <Page.Header>
++    <Page.HeaderContent>
++      <Page.Title>My Goals</Page.Title>
++      <p class="ui:text-muted-foreground text-sm">
++        Set your own credit and money goals, break them into smaller wins, and check in as you go.
++      </p>
++    </Page.HeaderContent>
++  </Page.Header>
++  <Page.Body>
++    {#snippet child()}
++      <MyGoals />
++    {/snippet}
++  </Page.Body>
++</Page.Root>
+diff --git a/packages/utils/src/lms/lms-destinations.ts b/packages/utils/src/lms/lms-destinations.ts
+index e8a7349..c6bfcd1 100644
+--- a/packages/utils/src/lms/lms-destinations.ts
++++ b/packages/utils/src/lms/lms-destinations.ts
+@@ -11,6 +11,7 @@ export const LMS_DESTINATION_KEYS = [
+   'directory',
+   'credit',
+   'disputes',
++  'goals',
+   'settings'
+ ] as const;
+ 
+@@ -99,6 +100,13 @@ export const LMS_DESTINATIONS: readonly LmsDestination[] = [
+     isConditional: false,
+     unavailableReason: () => null
+   },
++  {
++    key: 'goals',
++    path: '/lms/goals',
++    titleKey: 'lms_navigation.goals',
++    isConditional: false,
++    unavailableReason: () => null
++  },
+   {
+     key: 'settings',
+     path: '/lms/settings',
+-- 
+2.43.0
+

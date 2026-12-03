@@ -1,0 +1,42 @@
+From 2eb17277a1dd1b94f308bc8682a3685fdaddd208 Mon Sep 17 00:00:00 2001
+From: Scrybe Solutions <dev@scrybesolutions.com>
+Date: Mon, 9 Nov 2026 03:31:52 -0800
+Subject: [PATCH] Scrybe: bump axios in packages/core to match the lockfile
+
+Patch 0007 updated the lockfile and the api/dashboard manifests but missed
+packages/core, so a frozen-lockfile install failed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KvbYiLx83QyswKKtxCWAHs
+---
+ packages/core/package.json | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/packages/core/package.json b/packages/core/package.json
+index 1cc3378..e8defc7 100644
+--- a/packages/core/package.json
++++ b/packages/core/package.json
+@@ -49,8 +49,9 @@
+     "@cio/question-types": "workspace:*",
+     "@cio/tsconfig": "workspace:*",
+     "@cio/utils": "workspace:*",
++    "@supadata/js": "^1.4.0",
+     "ai": "^6.0.158",
+-    "axios": "^1.4.0",
++    "axios": "^1.21.0",
+     "drizzle-orm": "^0.44.7",
+     "ioredis": "^5.4.1",
+     "isomorphic-dompurify": "^3.7.1",
+@@ -59,8 +60,7 @@
+     "nanoid": "^5.1.5",
+     "pdf-parse": "^1.1.1",
+     "redis": "^4.7.0",
+-    "@supadata/js": "^1.4.0",
+-    "zod": "^4.2.1"
++    "zod": "4.2.1"
+   },
+   "devDependencies": {
+     "@types/node": "^24.10.1",
+-- 
+2.43.0
+

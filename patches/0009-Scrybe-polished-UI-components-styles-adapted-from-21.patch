@@ -1,0 +1,517 @@
+From cf2b84dda34c727c83f87c99bcf38f5202c419f9 Mon Sep 17 00:00:00 2001
+From: Scrybe Solutions <dev@scrybesolutions.com>
+Date: Sun, 8 Nov 2026 20:18:50 -0800
+Subject: [PATCH] Scrybe: polished UI components (styles adapted from 21st.dev)
+
+Our own Svelte builds in Scrybe colors, styled after 21st.dev community designs:
+- Progress tracker card for the Credit Journey path (flohoeller, Progress Tracker)
+- Score tile with change badge and trend line (OSAGI, KPI Tile)
+- Privacy choice cards with icons (ShadcnSpace, Radio Group with Plan Cards)
+- Chat bubbles and answer chips in Find your dispute (jakobhoeg, Chat Bubble; Suggestions)
+- Staged status bar per letter with follow-up chip (DHxWhy, Staged Progress Bar)
+- Three-step header on the Dispute Helper (Sean Hello, Vertical Descriptive Stepper)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KvbYiLx83QyswKKtxCWAHs
+---
+ .../lib/features/scrybe/credit-tracker.svelte | 73 +++----------------
+ .../lib/features/scrybe/dispute-finder.svelte | 21 ++++--
+ .../lib/features/scrybe/dispute-helper.svelte | 46 +++++++-----
+ .../features/scrybe/ui/choice-cards.svelte    | 45 ++++++++++++
+ .../features/scrybe/ui/flow-stepper.svelte    | 30 ++++++++
+ .../scrybe/ui/progress-tracker.svelte         | 39 ++++++++++
+ .../lib/features/scrybe/ui/score-tile.svelte  | 62 ++++++++++++++++
+ .../features/scrybe/ui/staged-progress.svelte | 42 +++++++++++
+ 8 files changed, 274 insertions(+), 84 deletions(-)
+ create mode 100644 apps/dashboard/src/lib/features/scrybe/ui/choice-cards.svelte
+ create mode 100644 apps/dashboard/src/lib/features/scrybe/ui/flow-stepper.svelte
+ create mode 100644 apps/dashboard/src/lib/features/scrybe/ui/progress-tracker.svelte
+ create mode 100644 apps/dashboard/src/lib/features/scrybe/ui/score-tile.svelte
+ create mode 100644 apps/dashboard/src/lib/features/scrybe/ui/staged-progress.svelte
+
+diff --git a/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte b/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
+index e134ca7..fe97cee 100644
+--- a/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
++++ b/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
+@@ -4,6 +4,9 @@
+   import { Input } from '@cio/ui/base/input';
+   import { currentOrg } from '$lib/utils/store/org';
+   import { scrybeApi, type Milestone, type Consent } from './api';
++  import ProgressTracker from './ui/progress-tracker.svelte';
++  import ScoreTile from './ui/score-tile.svelte';
++  import ChoiceCards from './ui/choice-cards.svelte';
+ 
+   interface Props {
+     adminView?: boolean;
+@@ -24,16 +27,19 @@
+   const SHARE_OPTIONS = [
+     {
+       value: 'none',
++      icon: 'lock',
+       label: 'Only me',
+       help: "Program staff can't see your steps, scores or notes. Nothing about your credit is sent to our email system."
+     },
+     {
+       value: 'progress',
++      icon: 'eye',
+       label: 'Share my progress',
+       help: 'Staff see which steps you finished, not your scores or notes. You may get follow-up emails when you finish a step.'
+     },
+     {
+       value: 'full',
++      icon: 'chart',
+       label: 'Share my progress and scores',
+       help: 'Staff see your steps, scores and notes so they can coach you.'
+     }
+@@ -136,19 +142,6 @@
+     }
+     return [...map.values()];
+   });
+-
+-  // Simple sparkline for the participant's own score history
+-  const W = 520,
+-    H = 140,
+-    PAD = 24;
+-  const path = $derived.by(() => {
+-    if (scores.length < 2) return '';
+-    const xs = scores.map((_, i) => PAD + (i * (W - 2 * PAD)) / (scores.length - 1));
+-    const lo = Math.min(...scores.map((s) => s.score!)) - 20;
+-    const hi = Math.max(...scores.map((s) => s.score!)) + 20;
+-    const ys = scores.map((s) => H - PAD - ((s.score! - lo) / (hi - lo)) * (H - 2 * PAD));
+-    return xs.map((x, i) => `${i ? 'L' : 'M'}${x},${ys[i]}`).join(' ');
+-  });
+ </script>
+ 
+ <div class="space-y-6">
+@@ -215,20 +208,7 @@
+           </p>
+           <Button variant="outline" size="sm" onclick={() => (editingConsent = true)}>Change</Button>
+         {:else}
+-          <div class="grid gap-3 md:grid-cols-3">
+-            {#each SHARE_OPTIONS as o (o.value)}
+-              <label
+-                class="cursor-pointer rounded-md border p-3 text-sm"
+-                style={choice.share === o.value
+-                  ? 'border-color:var(--primary);box-shadow:0 0 0 1px var(--primary)'
+-                  : ''}
+-              >
+-                <input type="radio" class="mr-2" value={o.value} bind:group={choice.share} />
+-                <b>{o.label}</b>
+-                <div class="text-muted-foreground mt-1 text-xs">{o.help}</div>
+-              </label>
+-            {/each}
+-          </div>
++          <ChoiceCards options={SHARE_OPTIONS} bind:value={choice.share} name="credit-share" />
+           <label class="flex items-start gap-2 text-sm">
+             <input type="checkbox" class="mt-1" bind:checked={choice.inTotals} />
+             <span>
+@@ -252,41 +232,10 @@
+     </Card.Root>
+ 
+     <div class="grid grid-cols-1 gap-4 lg:grid-cols-5">
+-      <Card.Root class="lg:col-span-3">
+-        <Card.Header>
+-          <Card.Title>Your path</Card.Title>
+-          <Card.Description>Five steps from stipend to credit. Log each one as you finish it.</Card.Description>
+-        </Card.Header>
+-        <Card.Content>
+-          <ol class="space-y-3">
+-            {#each kinds as k, i}
+-              <li class="flex items-center gap-3">
+-                <span
+-                  class="grid size-8 place-items-center rounded-full border text-sm font-semibold"
+-                  style={done.has(k) ? 'background:var(--primary);color:var(--primary-foreground)' : ''}
+-                >
+-                  {done.has(k) ? '✓' : i + 1}
+-                </span>
+-                <span class={done.has(k) ? 'font-medium' : 'text-muted-foreground'}>{k}</span>
+-              </li>
+-            {/each}
+-          </ol>
+-          {#if path}
+-            <p class="mt-6 mb-1 text-sm font-medium">Score over time</p>
+-            <svg viewBox="0 0 {W} {H}" class="w-full max-w-xl">
+-              <path d={path} fill="none" stroke="var(--primary)" stroke-width="3" />
+-              {#each scores as s, i}
+-                <text
+-                  x={PAD + (i * (W - 2 * PAD)) / (scores.length - 1)}
+-                  y={H - 4}
+-                  text-anchor="middle"
+-                  class="fill-current text-[10px] opacity-60">{s.score}</text
+-                >
+-              {/each}
+-            </svg>
+-          {/if}
+-        </Card.Content>
+-      </Card.Root>
++      <div class="space-y-4 lg:col-span-3">
++        <ProgressTracker title="Your path to credit" steps={kinds.map((k) => ({ label: k, done: done.has(k) }))} />
++        <ScoreTile scores={scores.map((m) => ({ score: m.score!, recordedOn: m.recordedOn }))} />
++      </div>
+ 
+       <Card.Root class="lg:col-span-2">
+         <Card.Header>
+diff --git a/apps/dashboard/src/lib/features/scrybe/dispute-finder.svelte b/apps/dashboard/src/lib/features/scrybe/dispute-finder.svelte
+index dd304bf..0178cf1 100644
+--- a/apps/dashboard/src/lib/features/scrybe/dispute-finder.svelte
++++ b/apps/dashboard/src/lib/features/scrybe/dispute-finder.svelte
+@@ -46,21 +46,32 @@
+   <Card.Content class="space-y-3">
+     {#each steps as s, i (i + s.qid)}
+       {@const q = QUESTIONS[s.qid]}
+-      <div class="flex">
+-        <div class={bubble} style="background:var(--muted)">
++      <!-- Chat bubbles and suggestion chips, styles adapted from 21st.dev "Chat Bubble" (jakobhoeg) and "Suggestions" -->
++      <div class="flex items-end gap-2">
++        <span
++          class="grid size-8 shrink-0 place-items-center rounded-full text-xs font-bold"
++          style="background:var(--primary);color:var(--primary-foreground)"
++          aria-hidden="true">S</span
++        >
++        <div class="{bubble} rounded-bl-md" style="background:var(--muted)">
+           <div class="font-medium">{q.ask}</div>
+           {#if q.help && !s.answer}<div class="text-muted-foreground text-xs">{q.help}</div>{/if}
+         </div>
+       </div>
+       {#if s.answer}
+         <div class="flex justify-end">
+-          <div class={bubble} style="background:var(--primary);color:var(--primary-foreground)">{s.answer}</div>
++          <div class="{bubble} rounded-br-md" style="background:var(--primary);color:var(--primary-foreground)">
++            {s.answer}
++          </div>
+         </div>
+       {:else}
+-        <div class="flex flex-wrap gap-2 pl-2">
++        <div class="flex flex-wrap gap-2 pl-10">
+           {#each q.options as o (o.label)}
+             <button
+-              class="hover:bg-muted rounded-full border px-3 py-1.5 text-left text-sm"
++              class="rounded-full px-3.5 py-1.5 text-left text-sm transition-transform hover:-translate-y-px"
++              style="background:var(--muted);border:1px solid transparent"
++              onmouseenter={(e) => ((e.currentTarget as HTMLElement).style.borderColor = 'var(--primary)')}
++              onmouseleave={(e) => ((e.currentTarget as HTMLElement).style.borderColor = 'transparent')}
+               onclick={() => pick(i, o.label, o.next)}
+             >
+               {o.label}
+diff --git a/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte b/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
+index 1fb19f3..8a297cc 100644
+--- a/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
++++ b/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
+@@ -22,6 +22,8 @@
+     type LetterItem
+   } from './letters';
+   import DisputeFinder from './dispute-finder.svelte';
++  import FlowStepper from './ui/flow-stepper.svelte';
++  import StagedProgress from './ui/staged-progress.svelte';
+   import type { Match } from './situations';
+ 
+   const field = 'w-full rounded-md border bg-transparent px-3 py-2 text-sm';
+@@ -143,6 +145,17 @@
+ </script>
+ 
+ <div class="max-w-5xl space-y-6">
++  <div class="rounded-2xl border p-5" style="background:var(--card)">
++    <FlowStepper
++      current={letters.length ? 2 : fromFinder ? 1 : 0}
++      steps={[
++        { title: 'Find your dispute', desc: 'Answer a few quick questions' },
++        { title: 'Fill in your letter', desc: 'One section per account' },
++        { title: 'Print and mail', desc: 'Certified mail, keep copies' }
++      ]}
++    />
++  </div>
++
+   <DisputeFinder onUse={applyMatch} />
+ 
+   <!-- Letter -->
+@@ -363,23 +376,22 @@
+     <Card.Root>
+       <Card.Header><Card.Title>Letters you have made</Card.Title></Card.Header>
+       <Card.Content>
+-        <table class="w-full text-sm">
+-          <thead class="text-muted-foreground text-left text-xs">
+-            <tr><th class="py-1">Letter</th><th>To</th><th>Accounts</th><th>Made</th><th>Follow up by</th></tr>
+-          </thead>
+-          <tbody>
+-            {#each disputes as d (d.id)}
+-              {@const due = new Date(new Date(d.createdAt).getTime() + 35 * 864e5)}
+-              <tr class="border-t">
+-                <td class="py-2">{kindLabel(d.kind)}</td>
+-                <td>{d.recipient}</td>
+-                <td class="text-muted-foreground">{d.items.map((i) => i.creditor).join(', ')}</td>
+-                <td class="text-muted-foreground">{new Date(d.createdAt).toLocaleDateString()}</td>
+-                <td style={due < new Date() ? 'color:#b91c1c;font-weight:600' : ''}>{due.toLocaleDateString()}</td>
+-              </tr>
+-            {/each}
+-          </tbody>
+-        </table>
++        <div class="divide-y">
++          {#each disputes as d (d.id)}
++            {@const made = new Date(d.createdAt)}
++            {@const due = new Date(made.getTime() + 35 * 864e5)}
++            {@const days = (Date.now() - made.getTime()) / 864e5}
++            <StagedProgress
++              title="{kindLabel(d.kind)}: {d.items.map((i) => i.creditor).join(', ')}"
++              meta="to {d.recipient} · made {made.toLocaleDateString()}"
++              stages={['Letter made', 'Investigating', 'Follow up']}
++              progress={Math.min(1, days / 35)}
++              chip={days >= 35
++                ? { text: 'Follow up now', tone: 'due' }
++                : { text: `Follow up by ${due.toLocaleDateString()}`, tone: 'ok' }}
++            />
++          {/each}
++        </div>
+         <p class="text-muted-foreground mt-2 text-xs">
+           Follow-up dates allow 30 days for the investigation plus 5 days for mail. No answer by then? Use "I already
+           disputed and it was not fixed" above. We keep only the letter type, who it went to, the company, last 4 digits
+diff --git a/apps/dashboard/src/lib/features/scrybe/ui/choice-cards.svelte b/apps/dashboard/src/lib/features/scrybe/ui/choice-cards.svelte
+new file mode 100644
+index 0000000..33eed29
+--- /dev/null
++++ b/apps/dashboard/src/lib/features/scrybe/ui/choice-cards.svelte
+@@ -0,0 +1,45 @@
++<!-- Selectable cards with icon, title, description and radio. Style adapted from 21st.dev "Radio Group with Plan Cards" (ShadcnSpace). -->
++<script lang="ts">
++  type Opt = { value: string; label: string; help: string; icon: 'lock' | 'eye' | 'chart' };
++  let { options, value = $bindable(), name }: { options: readonly Opt[]; value: string; name: string } = $props();
++  const ICON: Record<Opt['icon'], string> = {
++    lock: 'M7 11V7a5 5 0 0110 0v4M5 11h14v10H5z',
++    eye: 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12zm10 3a3 3 0 100-6 3 3 0 000 6z',
++    chart: 'M4 20V10m6 10V4m6 16v-7m4 7H2'
++  };
++</script>
++
++<div class="space-y-2" role="radiogroup">
++  {#each options as o (o.value)}
++    {@const on = value === o.value}
++    <label
++      class="flex cursor-pointer items-center gap-3 rounded-xl border p-3 transition-colors"
++      style={on ? 'border-color:var(--primary);box-shadow:0 0 0 1px var(--primary)' : ''}
++    >
++      <span
++        class="grid size-10 shrink-0 place-items-center rounded-lg"
++        style="background:color-mix(in oklab, var(--primary) {on ? 16 : 8}%, transparent);color:var(--primary)"
++      >
++        <svg
++          viewBox="0 0 24 24"
++          class="size-5"
++          fill="none"
++          stroke="currentColor"
++          stroke-width="1.8"
++          stroke-linecap="round"><path d={ICON[o.icon]} /></svg
++        >
++      </span>
++      <span class="min-w-0 flex-1">
++        <span class="block text-sm font-semibold">{o.label}</span>
++        <span class="text-muted-foreground block text-xs">{o.help}</span>
++      </span>
++      <input type="radio" {name} value={o.value} bind:group={value} class="sr-only" />
++      <span
++        class="grid size-5 shrink-0 place-items-center rounded-full border-2"
++        style="border-color:{on ? 'var(--primary)' : 'var(--border)'}"
++      >
++        {#if on}<span class="size-2.5 rounded-full" style="background:var(--primary)"></span>{/if}
++      </span>
++    </label>
++  {/each}
++</div>
+diff --git a/apps/dashboard/src/lib/features/scrybe/ui/flow-stepper.svelte b/apps/dashboard/src/lib/features/scrybe/ui/flow-stepper.svelte
+new file mode 100644
+index 0000000..0bd4eb0
+--- /dev/null
++++ b/apps/dashboard/src/lib/features/scrybe/ui/flow-stepper.svelte
+@@ -0,0 +1,30 @@
++<!-- Numbered steps with descriptions. Style adapted from 21st.dev "Vertical Descriptive Stepper" (Sean Hello). -->
++<script lang="ts">
++  let { steps, current }: { steps: { title: string; desc: string }[]; current: number } = $props();
++</script>
++
++<ol class="grid gap-4 sm:grid-cols-3">
++  {#each steps as s, i (s.title)}
++    {@const state = i < current ? 'done' : i === current ? 'now' : 'next'}
++    <li class="flex items-start gap-3">
++      <span
++        class="grid size-8 shrink-0 place-items-center rounded-full text-sm font-semibold"
++        style={state === 'next'
++          ? 'background:var(--muted);color:var(--muted-foreground)'
++          : 'background:var(--primary);color:var(--primary-foreground)'}
++      >
++        {#if state === 'done'}
++          <svg viewBox="0 0 24 24" class="size-4" fill="none" stroke="currentColor" stroke-width="3"
++            ><path d="M5 12l5 5L20 7" /></svg
++          >
++        {:else}{i + 1}{/if}
++      </span>
++      <span>
++        <span class="block text-sm font-semibold" style={state === 'next' ? 'color:var(--muted-foreground)' : ''}
++          >{s.title}</span
++        >
++        <span class="text-muted-foreground block text-xs">{s.desc}</span>
++      </span>
++    </li>
++  {/each}
++</ol>
+diff --git a/apps/dashboard/src/lib/features/scrybe/ui/progress-tracker.svelte b/apps/dashboard/src/lib/features/scrybe/ui/progress-tracker.svelte
+new file mode 100644
+index 0000000..8180336
+--- /dev/null
++++ b/apps/dashboard/src/lib/features/scrybe/ui/progress-tracker.svelte
+@@ -0,0 +1,39 @@
++<!-- Checklist card with a progress bar. Style adapted from 21st.dev "Progress Tracker" (flohoeller). -->
++<script lang="ts">
++  let { title, steps }: { title: string; steps: { label: string; done: boolean }[] } = $props();
++  const done = $derived(steps.filter((s) => s.done).length);
++  const pct = $derived(steps.length ? Math.round((done / steps.length) * 100) : 0);
++</script>
++
++<div class="rounded-2xl border p-5" style="background:var(--card);box-shadow:0 1px 2px rgba(0,0,0,.04)">
++  <div class="flex items-center justify-between">
++    <span class="font-semibold">{title}</span>
++    <span class="text-muted-foreground text-sm tabular-nums">{done}/{steps.length}</span>
++  </div>
++  <div class="mt-3 h-2 w-full overflow-hidden rounded-full" style="background:var(--muted)">
++    <div
++      class="h-full rounded-full"
++      style="width:{pct}%;background:var(--primary);transition:width .6s cubic-bezier(.2,.8,.2,1)"
++    ></div>
++  </div>
++  <ul class="mt-4 space-y-3">
++    {#each steps as s (s.label)}
++      <li class="flex items-center gap-3 text-sm">
++        {#if s.done}
++          <span
++            class="grid size-5 shrink-0 place-items-center rounded-full"
++            style="background:var(--primary);color:var(--primary-foreground)"
++          >
++            <svg viewBox="0 0 24 24" class="size-3" fill="none" stroke="currentColor" stroke-width="3"
++              ><path d="M5 12l5 5L20 7" /></svg
++            >
++          </span>
++          <span class="text-muted-foreground line-through decoration-1">{s.label}</span>
++        {:else}
++          <span class="size-5 shrink-0 rounded-full border-2" style="border-color:var(--border)"></span>
++          <span>{s.label}</span>
++        {/if}
++      </li>
++    {/each}
++  </ul>
++</div>
+diff --git a/apps/dashboard/src/lib/features/scrybe/ui/score-tile.svelte b/apps/dashboard/src/lib/features/scrybe/ui/score-tile.svelte
+new file mode 100644
+index 0000000..465afd6
+--- /dev/null
++++ b/apps/dashboard/src/lib/features/scrybe/ui/score-tile.svelte
+@@ -0,0 +1,62 @@
++<!-- Big number, change badge and trend line. Style adapted from 21st.dev "KPI Tile" (OSAGI). -->
++<script lang="ts">
++  let { scores }: { scores: { score: number; recordedOn: string }[] } = $props();
++  const first = $derived(scores[0]);
++  const last = $derived(scores[scores.length - 1]);
++  const change = $derived(first && last ? last.score - first.score : 0);
++  const W = 300,
++    H = 70;
++  const pts = $derived.by(() => {
++    if (scores.length < 2) return [] as [number, number][];
++    const lo = Math.min(...scores.map((s) => s.score)) - 10;
++    const hi = Math.max(...scores.map((s) => s.score)) + 10;
++    return scores.map(
++      (s, i) =>
++        [4 + (i * (W - 8)) / (scores.length - 1), H - 6 - ((s.score - lo) / (hi - lo)) * (H - 12)] as [number, number]
++    );
++  });
++  const line = $derived(pts.map(([x, y], i) => `${i ? 'L' : 'M'}${x.toFixed(1)},${y.toFixed(1)}`).join(' '));
++  const area = $derived(pts.length ? `${line} L${pts[pts.length - 1][0]},${H} L${pts[0][0]},${H} Z` : '');
++  const fmt = (d: string) => new Date(d + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
++</script>
++
++<div class="rounded-2xl border p-5" style="background:var(--card);box-shadow:0 1px 2px rgba(0,0,0,.04)">
++  <div class="text-muted-foreground text-sm">Your credit score</div>
++  {#if last}
++    <div class="mt-1 flex items-baseline gap-2">
++      <span class="text-4xl font-semibold tracking-tight tabular-nums">{last.score}</span>
++      {#if scores.length > 1}
++        <span
++          class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium tabular-nums"
++          style={change >= 0
++            ? 'background:color-mix(in oklab, var(--primary) 12%, transparent);color:var(--primary)'
++            : 'background:#fee2e2;color:#b91c1c'}
++        >
++          <svg viewBox="0 0 24 24" class="size-3" fill="none" stroke="currentColor" stroke-width="2.5"
++            ><path d={change >= 0 ? 'M7 17L17 7M9 7h8v8' : 'M7 7l10 10M17 9v8H9'} /></svg
++          >
++          {change >= 0 ? '+' : ''}{change}
++        </span>
++      {/if}
++    </div>
++    <div class="text-muted-foreground text-xs">
++      {scores.length > 1 ? `since ${fmt(first.recordedOn)}` : `checked ${fmt(last.recordedOn)}`}
++    </div>
++    {#if pts.length}
++      <svg viewBox="0 0 {W} {H}" class="mt-3 h-16 w-full" preserveAspectRatio="none">
++        <defs>
++          <linearGradient id="scoreFill" x1="0" y1="0" x2="0" y2="1">
++            <stop offset="0%" stop-color="var(--primary)" stop-opacity=".18" />
++            <stop offset="100%" stop-color="var(--primary)" stop-opacity="0" />
++          </linearGradient>
++        </defs>
++        <path d={area} fill="url(#scoreFill)" />
++        <path d={line} fill="none" stroke="var(--primary)" stroke-width="2" vector-effect="non-scaling-stroke" />
++        <circle cx={pts[pts.length - 1][0]} cy={pts[pts.length - 1][1]} r="3.5" fill="var(--primary)" />
++      </svg>
++    {/if}
++  {:else}
++    <div class="mt-1 text-4xl font-semibold" style="color:var(--muted-foreground)">--</div>
++    <div class="text-muted-foreground text-xs">Log a "Score check-in" to start your trend line.</div>
++  {/if}
++</div>
+diff --git a/apps/dashboard/src/lib/features/scrybe/ui/staged-progress.svelte b/apps/dashboard/src/lib/features/scrybe/ui/staged-progress.svelte
+new file mode 100644
+index 0000000..0879656
+--- /dev/null
++++ b/apps/dashboard/src/lib/features/scrybe/ui/staged-progress.svelte
+@@ -0,0 +1,42 @@
++<!-- Status row with labeled stages. Style adapted from 21st.dev "Staged Progress Bar" (DHxWhy). -->
++<script lang="ts">
++  let {
++    title,
++    meta,
++    stages,
++    progress,
++    chip
++  }: { title: string; meta: string; stages: string[]; progress: number; chip?: { text: string; tone: 'ok' | 'due' } } =
++    $props();
++  const reached = $derived(Math.min(stages.length, Math.floor(progress * (stages.length - 1) + 1e-9) + 1));
++</script>
++
++<div class="py-4">
++  <div class="flex items-start justify-between gap-3">
++    <div class="min-w-0">
++      <div class="truncate text-sm font-medium">{title}</div>
++      <div class="text-muted-foreground truncate font-mono text-xs">{meta}</div>
++    </div>
++    {#if chip}
++      <span
++        class="shrink-0 rounded-full px-2.5 py-0.5 text-xs font-medium"
++        style={chip.tone === 'due'
++          ? 'background:#fee2e2;color:#b91c1c'
++          : 'background:color-mix(in oklab, var(--primary) 12%, transparent);color:var(--primary)'}>{chip.text}</span
++      >
++    {/if}
++  </div>
++  <div class="mt-3 h-1.5 w-full overflow-hidden rounded-full" style="background:var(--muted)">
++    <div
++      class="h-full rounded-full"
++      style="width:{Math.max(4, Math.min(100, progress * 100))}%;background:{chip?.tone === 'due'
++        ? '#dc2626'
++        : 'var(--primary)'}"
++    ></div>
++  </div>
++  <div class="mt-2 flex justify-between text-[11px] font-medium tracking-wide uppercase">
++    {#each stages as st, i (st)}
++      <span style="color:{i < reached ? 'var(--primary)' : 'var(--muted-foreground)'}">{st}</span>
++    {/each}
++  </div>
++</div>
+-- 
+2.43.0
+

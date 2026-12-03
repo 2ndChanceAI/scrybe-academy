@@ -1,0 +1,475 @@
+From c82399eaed9af76f7147483fb3368dda1ab84605 Mon Sep 17 00:00:00 2001
+From: Scrybe Solutions <dev@scrybesolutions.com>
+Date: Sun, 8 Nov 2026 20:04:28 -0800
+Subject: [PATCH] Scrybe: participant choice for credit information sharing
+
+Each participant picks who sees their credit info (nothing pre-selected; private until saved):
+- Only me: hidden from staff, nothing sent to Wix
+- Share my progress: staff see steps only; Wix gets milestones without scores
+- Share my progress and scores: staff see steps, scores and notes
+Plus a separate opt-in to be counted in anonymous Impact totals.
+Credit Tracker shows only shared participants with a count of private ones;
+Impact credit numbers include only those who opted in; can be changed anytime.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KvbYiLx83QyswKKtxCWAHs
+---
+ apps/api/src/routes/scrybe/index.ts           |  85 +++++++++--
+ apps/api/src/routes/scrybe/wix-sync.ts        |  18 ++-
+ apps/dashboard/src/lib/features/scrybe/api.ts |   2 +
+ .../lib/features/scrybe/credit-tracker.svelte | 134 ++++++++++++++++--
+ .../src/lib/features/scrybe/impact.svelte     |   4 +-
+ 5 files changed, 217 insertions(+), 26 deletions(-)
+
+diff --git a/apps/api/src/routes/scrybe/index.ts b/apps/api/src/routes/scrybe/index.ts
+index d578ccd..aa7edef 100644
+--- a/apps/api/src/routes/scrybe/index.ts
++++ b/apps/api/src/routes/scrybe/index.ts
+@@ -3,7 +3,8 @@
+  *
+  *  GET  /scrybe/directory       AAN directory: people in the org + listed organizations
+  *  POST /scrybe/directory/orgs  Admin: add an organization listing
+- *  GET  /scrybe/credit          Stipend-to-Credit milestones (admins see everyone, students see their own)
++ *  GET  /scrybe/credit          Stipend-to-Credit milestones (your own; staff see others only as each person chose)
++ *  GET/PUT /scrybe/credit/consent  Your choice: who sees your credit info, and whether you count in program totals
+  *  POST /scrybe/credit          Log a milestone for yourself
+  *  GET  /scrybe/impact          Admin: funder-ready numbers for the whole academy
+  *  POST /scrybe/wix/:siteName/enroll   Wix "Send HTTP request" -> course invite email (x-scrybe-key header)
+@@ -62,6 +63,16 @@ function ensureTables() {
+         recorded_on date not null default current_date,
+         created_at timestamptz not null default now()
+       )`);
++    // Each participant's own choice about who sees their credit information. No row = not shared.
++    await db.execute(sql`
++      create table if not exists scrybe_credit_consent (
++        organization_id uuid not null,
++        profile_id uuid not null,
++        share text not null default 'none' check (share in ('none','progress','full')),
++        in_totals boolean not null default false,
++        updated_at timestamptz not null default now(),
++        primary key (organization_id, profile_id)
++      )`);
+   })();
+   return ready;
+ }
+@@ -101,6 +112,13 @@ const ZMilestone = z.object({
+     .optional()
+ });
+ 
++export const SHARE_LEVELS = ['none', 'progress', 'full'] as const;
++const ZConsent = z.object({ share: z.enum(SHARE_LEVELS), inTotals: z.boolean() });
++
++// Only participants who chose to be counted appear in program totals.
++const counted = (orgId: string) =>
++  sql`(select profile_id from scrybe_credit_consent where organization_id = ${orgId} and in_totals)`;
++
+ const ZWixEnroll = z.object({
+   key: z.string().optional(),
+   email: z.string().email(),
+@@ -151,21 +169,67 @@ export const scrybeRouter = new Hono()
+     );
+     return c.json({ success: true, data: row }, 201);
+   })
++  .get('/credit/consent', authMiddleware, orgMemberMiddleware, async (c) => {
++    await ensureTables();
++    const orgId = c.req.header('cio-org-id')!;
++    const user = c.get('user') as { id: string };
++    const [row] = rows<Record<string, unknown>>(
++      await db.execute(sql`
++        select share, in_totals as "inTotals", updated_at as "updatedAt" from scrybe_credit_consent
++        where organization_id = ${orgId} and profile_id = ${user.id}`)
++    );
++    return c.json({ success: true, data: row ?? null });
++  })
++  .put('/credit/consent', authMiddleware, orgMemberMiddleware, valid(ZConsent), async (c) => {
++    await ensureTables();
++    const orgId = c.req.header('cio-org-id')!;
++    const user = c.get('user') as { id: string };
++    const b = c.req.valid('json');
++    await db.execute(sql`
++      insert into scrybe_credit_consent (organization_id, profile_id, share, in_totals)
++      values (${orgId}, ${user.id}, ${b.share}, ${b.inTotals})
++      on conflict (organization_id, profile_id) do update
++        set share = excluded.share, in_totals = excluded.in_totals, updated_at = now()`);
++    return c.json({ success: true, data: b });
++  })
+   .get('/credit', authMiddleware, orgMemberMiddleware, async (c) => {
+     await ensureTables();
+     const orgId = c.req.header('cio-org-id')!;
+     const user = c.get('user') as { id: string };
+     const roles = (c.get('orgRoles') as Record<string, number> | undefined) ?? {};
+     const isAdmin = roles[orgId] === 1 || roles[orgId] === 2;
++    // Staff see other participants only as far as each participant chose to share:
++    //   none -> hidden, progress -> milestones without scores or notes, full -> everything.
+     const data = rows<Record<string, unknown>>(
+       await db.execute(sql`
+-        select m.id, m.kind, m.score, m.note, m.recorded_on as "recordedOn",
+-               m.profile_id as "profileId", coalesce(nullif(p.fullname,''), p.username) as name
+-        from scrybe_credit_milestone m join profile p on p.id = m.profile_id
+-        where m.organization_id = ${orgId} ${isAdmin ? sql`` : sql`and m.profile_id = ${user.id}`}
++        select m.id, m.kind,
++               case when m.profile_id = ${user.id} or cs.share = 'full' then m.score end as score,
++               case when m.profile_id = ${user.id} or cs.share = 'full' then m.note end as note,
++               m.recorded_on as "recordedOn", m.profile_id as "profileId",
++               coalesce(nullif(p.fullname,''), p.username) as name,
++               case when m.profile_id = ${user.id} then 'self' else cs.share end as share
++        from scrybe_credit_milestone m
++        join profile p on p.id = m.profile_id
++        left join scrybe_credit_consent cs on cs.organization_id = m.organization_id and cs.profile_id = m.profile_id
++        where m.organization_id = ${orgId}
++          and ${
++            isAdmin
++              ? sql`(m.profile_id = ${user.id} or cs.share in ('progress','full'))`
++              : sql`m.profile_id = ${user.id}`
++          }
+         order by m.recorded_on desc, m.created_at desc limit 1000`)
+     );
+-    return c.json({ success: true, data: { isAdmin, kinds: CREDIT_KINDS, milestones: data } });
++    let notShared = 0;
++    if (isAdmin) {
++      const [n] = rows<{ n: number }>(
++        await db.execute(sql`
++          select count(distinct m.profile_id)::int as n from scrybe_credit_milestone m
++          left join scrybe_credit_consent cs on cs.organization_id = m.organization_id and cs.profile_id = m.profile_id
++          where m.organization_id = ${orgId} and m.profile_id <> ${user.id} and coalesce(cs.share,'none') = 'none'`)
++      );
++      notShared = n?.n ?? 0;
++    }
++    return c.json({ success: true, data: { isAdmin, kinds: CREDIT_KINDS, milestones: data, notShared } });
+   })
+   .post('/credit', authMiddleware, orgMemberMiddleware, valid(ZMilestone), async (c) => {
+     await ensureTables();
+@@ -197,8 +261,8 @@ export const scrybeRouter = new Hono()
+           (select count(*) from students)::int as "enrollments",
+           (select count(*) from students where completed_at is not null)::int as "completions",
+           (select count(*) from students where certificate_earned_at is not null)::int as "certificates",
+-          (select count(distinct profile_id) from scrybe_credit_milestone where organization_id = ${orgId})::int as "creditParticipants",
+-          (select count(*) from scrybe_credit_milestone where organization_id = ${orgId})::int as "creditMilestones"`)
++          (select count(distinct profile_id) from scrybe_credit_milestone where organization_id = ${orgId} and profile_id in ${counted(orgId)})::int as "creditParticipants",
++          (select count(*) from scrybe_credit_milestone where organization_id = ${orgId} and profile_id in ${counted(orgId)})::int as "creditMilestones"`)
+     );
+     const perCourse = rows<Record<string, unknown>>(
+       await db.execute(sql`
+@@ -216,7 +280,8 @@ export const scrybeRouter = new Hono()
+           select profile_id,
+             (array_agg(score order by recorded_on asc) filter (where score is not null))[1] as first_score,
+             (array_agg(score order by recorded_on desc) filter (where score is not null))[1] as last_score
+-          from scrybe_credit_milestone where organization_id = ${orgId} group by profile_id
++          from scrybe_credit_milestone where organization_id = ${orgId} and profile_id in ${counted(orgId)}
++          group by profile_id
+         )
+         select count(*) filter (where last_score > first_score)::int as improved,
+                coalesce(round(avg(last_score - first_score)),0)::int as "avgChange"
+@@ -225,7 +290,7 @@ export const scrybeRouter = new Hono()
+     const byKind = rows<Record<string, unknown>>(
+       await db.execute(sql`
+         select kind, count(distinct profile_id)::int as people from scrybe_credit_milestone
+-        where organization_id = ${orgId} group by kind`)
++        where organization_id = ${orgId} and profile_id in ${counted(orgId)} group by kind`)
+     );
+     return c.json({ success: true, data: { totals, perCourse, scoreChange, byKind } });
+   })
+diff --git a/apps/api/src/routes/scrybe/wix-sync.ts b/apps/api/src/routes/scrybe/wix-sync.ts
+index 79d2811..cbc5ce8 100644
+--- a/apps/api/src/routes/scrybe/wix-sync.ts
++++ b/apps/api/src/routes/scrybe/wix-sync.ts
+@@ -44,6 +44,15 @@ export function ensureSyncTables() {
+         created_at timestamptz not null default now(),
+         sent_at timestamptz
+       )`);
++    await db.execute(sql`
++      create table if not exists scrybe_credit_consent (
++        organization_id uuid not null,
++        profile_id uuid not null,
++        share text not null default 'none' check (share in ('none','progress','full')),
++        in_totals boolean not null default false,
++        updated_at timestamptz not null default now(),
++        primary key (organization_id, profile_id)
++      )`);
+   })();
+   return ready;
+ }
+@@ -70,13 +79,16 @@ async function collectEvents(orgId: string, since: string): Promise<Pending[]> {
+       sql`select gm.id, gm.certificate_earned_at as at, ${person} ${base} and gm.certificate_earned_at > ${since}`
+     )
+   );
++  // Credit events follow each participant's choice: not shared -> nothing is sent,
++  // progress -> the milestone without the score, full -> milestone and score.
+   const credit = rows<Record<string, string | number>>(
+     await db.execute(sql`
+-      select m.id, m.created_at as at, m.kind, m.score, p.email, p.fullname
++      select m.id, m.created_at as at, m.kind,
++             case when cs.share = 'full' then m.score end as score, p.email, p.fullname
+       from scrybe_credit_milestone m join profile p on p.id = m.profile_id
+-      where m.organization_id = ${orgId} and m.created_at > ${since}`)
++      join scrybe_credit_consent cs on cs.organization_id = m.organization_id and cs.profile_id = m.profile_id
++      where m.organization_id = ${orgId} and m.created_at > ${since} and cs.share in ('progress','full')`)
+   );
+-
+   const who = (r: Record<string, unknown>) => {
+     const full = String(r.fullname ?? '').trim();
+     const [firstName, ...rest] = full.split(' ');
+diff --git a/apps/dashboard/src/lib/features/scrybe/api.ts b/apps/dashboard/src/lib/features/scrybe/api.ts
+index 33c3d1c..28e803e 100644
+--- a/apps/dashboard/src/lib/features/scrybe/api.ts
++++ b/apps/dashboard/src/lib/features/scrybe/api.ts
+@@ -45,7 +45,9 @@ export type Milestone = {
+   recordedOn: string;
+   profileId?: string;
+   name?: string;
++  share?: 'self' | 'progress' | 'full';
+ };
++export type Consent = { share: 'none' | 'progress' | 'full'; inTotals: boolean; updatedAt?: string };
+ export type Impact = {
+   totals: Record<
+     'members' | 'courses' | 'enrollments' | 'completions' | 'certificates' | 'creditParticipants' | 'creditMilestones',
+diff --git a/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte b/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
+index f659d93..e134ca7 100644
+--- a/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
++++ b/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
+@@ -3,7 +3,7 @@
+   import { Button } from '@cio/ui/base/button';
+   import { Input } from '@cio/ui/base/input';
+   import { currentOrg } from '$lib/utils/store/org';
+-  import { scrybeApi, type Milestone } from './api';
++  import { scrybeApi, type Milestone, type Consent } from './api';
+ 
+   interface Props {
+     adminView?: boolean;
+@@ -13,14 +13,57 @@
+   let milestones: Milestone[] = $state([]);
+   let kinds: string[] = $state([]);
+   let isAdmin = $state(false);
++  let notShared = $state(0);
++
++  // The participant's own choice about who sees their credit information
++  let consent: Consent | null = $state(null);
++  // Nothing pre-selected: sharing is an active choice. Until saved, everything is private.
++  let choice: { share: Consent['share'] | ''; inTotals: boolean } = $state({ share: '', inTotals: false });
++  let consentMsg = $state('');
++  let editingConsent = $state(false);
++  const SHARE_OPTIONS = [
++    {
++      value: 'none',
++      label: 'Only me',
++      help: "Program staff can't see your steps, scores or notes. Nothing about your credit is sent to our email system."
++    },
++    {
++      value: 'progress',
++      label: 'Share my progress',
++      help: 'Staff see which steps you finished, not your scores or notes. You may get follow-up emails when you finish a step.'
++    },
++    {
++      value: 'full',
++      label: 'Share my progress and scores',
++      help: 'Staff see your steps, scores and notes so they can coach you.'
++    }
++  ] as const;
++  async function loadConsent() {
++    consent = await scrybeApi<Consent | null>('/credit/consent');
++    if (consent) choice = { share: consent.share, inTotals: consent.inTotals };
++  }
++  async function saveConsent() {
++    consentMsg = '';
++    try {
++      await scrybeApi('/credit/consent', { method: 'PUT', body: JSON.stringify(choice) });
++      await loadConsent();
++      editingConsent = false;
++      consentMsg = 'Saved. You can change this anytime.';
++    } catch (e) {
++      consentMsg = (e as Error).message;
++    }
++  }
+   let error = $state('');
+   let saving = $state(false);
+   let form = $state({ kind: '', score: '', note: '', recordedOn: new Date().toISOString().slice(0, 10) });
+ 
+   async function load() {
+     try {
+-      const d = await scrybeApi<{ isAdmin: boolean; kinds: string[]; milestones: Milestone[] }>('/credit');
++      const d = await scrybeApi<{ isAdmin: boolean; kinds: string[]; milestones: Milestone[]; notShared: number }>(
++        '/credit'
++      );
+       milestones = d.milestones;
++      notShared = d.notShared ?? 0;
+       kinds = d.kinds;
+       isAdmin = d.isAdmin;
+       if (!form.kind) form.kind = kinds[0];
+@@ -35,6 +78,7 @@
+     if (id && id !== loadedFor) {
+       loadedFor = id;
+       load();
++      if (!adminView) loadConsent().catch(() => {});
+     }
+   });
+ 
+@@ -61,7 +105,7 @@
+     }
+   }
+ 
+-  const mine = $derived(adminView ? [] : milestones);
++  const mine = $derived(adminView ? [] : milestones.filter((m) => m.share === 'self' || m.share == null));
+   const scores = $derived(
+     [...mine].filter((m) => m.score != null).sort((a, b) => a.recordedOn.localeCompare(b.recordedOn))
+   );
+@@ -71,11 +115,17 @@
+   const participants = $derived.by(() => {
+     const map = new Map<
+       string,
+-      { name: string; first?: number; last?: number; steps: Set<string>; lastDate: string }
++      { name: string; first?: number; last?: number; steps: Set<string>; lastDate: string; share?: string }
+     >();
+-    for (const m of [...milestones].sort((a, b) => a.recordedOn.localeCompare(b.recordedOn))) {
++    const others = milestones.filter((m) => m.share !== 'self');
++    for (const m of others.sort((a, b) => a.recordedOn.localeCompare(b.recordedOn))) {
+       const key = m.profileId ?? 'me';
+-      const p = map.get(key) ?? { name: m.name ?? 'Participant', steps: new Set<string>(), lastDate: m.recordedOn };
++      const p = map.get(key) ?? {
++        name: m.name ?? 'Participant',
++        steps: new Set<string>(),
++        lastDate: m.recordedOn,
++        share: m.share
++      };
+       p.steps.add(m.kind);
+       p.lastDate = m.recordedOn;
+       if (m.score != null) {
+@@ -108,7 +158,9 @@
+     <Card.Root>
+       <Card.Header>
+         <Card.Title>Participants</Card.Title>
+-        <Card.Description>Everyone logging milestones in the Stipend-to-Credit Track.</Card.Description>
++        <Card.Description>
++          Participants who chose to share. Each person decides whether you see their progress only, or their scores too.
++        </Card.Description>
+       </Card.Header>
+       <Card.Content>
+         <table class="w-full text-sm">
+@@ -116,7 +168,7 @@
+             <tr
+               ><th class="py-2">Participant</th><th>Steps done</th><th>First score</th><th>Latest score</th><th
+                 >Change</th
+-              ><th>Last update</th></tr
++              ><th>Last update</th><th>Sharing</th></tr
+             >
+           </thead>
+           <tbody>
+@@ -130,15 +182,75 @@
+                   {p.first != null && p.last != null ? (p.last - p.first >= 0 ? '+' : '') + (p.last - p.first) : '-'}
+                 </td>
+                 <td>{p.lastDate}</td>
++                <td class="text-muted-foreground">{p.share === 'full' ? 'Progress and scores' : 'Progress only'}</td>
+               </tr>
+             {:else}
+-              <tr><td colspan="6" class="text-muted-foreground py-4">No milestones logged yet.</td></tr>
++              <tr><td colspan="7" class="text-muted-foreground py-4">No shared milestones yet.</td></tr>
+             {/each}
+           </tbody>
+         </table>
++        {#if notShared}
++          <p class="text-muted-foreground mt-3 text-xs">
++            {notShared} participant(s) are tracking privately and chose not to share. They are not shown here.
++          </p>
++        {/if}
+       </Card.Content>
+     </Card.Root>
+   {:else}
++    <Card.Root style={consent ? '' : 'border-color:var(--primary);box-shadow:0 0 0 1px var(--primary)'}>
++      <Card.Header>
++        <Card.Title>Your privacy choice</Card.Title>
++        <Card.Description>
++          You decide who sees your credit information. Until you choose, everything stays private to you.
++        </Card.Description>
++      </Card.Header>
++      <Card.Content class="space-y-3">
++        {#if consent && !editingConsent}
++          <p class="text-sm">
++            <b>{SHARE_OPTIONS.find((o) => o.value === consent!.share)?.label}</b>.
++            {SHARE_OPTIONS.find((o) => o.value === consent!.share)?.help}
++            {consent.inTotals
++              ? 'You are counted in anonymous program totals.'
++              : 'You are not counted in program totals.'}
++          </p>
++          <Button variant="outline" size="sm" onclick={() => (editingConsent = true)}>Change</Button>
++        {:else}
++          <div class="grid gap-3 md:grid-cols-3">
++            {#each SHARE_OPTIONS as o (o.value)}
++              <label
++                class="cursor-pointer rounded-md border p-3 text-sm"
++                style={choice.share === o.value
++                  ? 'border-color:var(--primary);box-shadow:0 0 0 1px var(--primary)'
++                  : ''}
++              >
++                <input type="radio" class="mr-2" value={o.value} bind:group={choice.share} />
++                <b>{o.label}</b>
++                <div class="text-muted-foreground mt-1 text-xs">{o.help}</div>
++              </label>
++            {/each}
++          </div>
++          <label class="flex items-start gap-2 text-sm">
++            <input type="checkbox" class="mt-1" bind:checked={choice.inTotals} />
++            <span>
++              Count me in anonymous program totals. Your name is never shown; totals like "12 people improved their
++              score" help the program report to funders.
++            </span>
++          </label>
++          <div class="flex gap-2">
++            <button
++              class="rounded-md px-4 py-2 text-sm font-medium"
++              style="background:var(--primary);color:var(--primary-foreground)"
++              onclick={saveConsent}
++              disabled={!choice.share}
++              style:opacity={choice.share ? 1 : 0.5}>Save my choice</button
++            >
++            {#if consent}<Button variant="ghost" onclick={() => (editingConsent = false)}>Cancel</Button>{/if}
++          </div>
++        {/if}
++        {#if consentMsg}<p class="text-sm">{consentMsg}</p>{/if}
++      </Card.Content>
++    </Card.Root>
++
+     <div class="grid grid-cols-1 gap-4 lg:grid-cols-5">
+       <Card.Root class="lg:col-span-3">
+         <Card.Header>
+@@ -179,7 +291,7 @@
+       <Card.Root class="lg:col-span-2">
+         <Card.Header>
+           <Card.Title>Log a milestone</Card.Title>
+-          <Card.Description>Only you and program staff can see this.</Card.Description>
++          <Card.Description>Who can see this follows your privacy choice above.</Card.Description>
+         </Card.Header>
+         <Card.Content>
+           <form class="space-y-3" onsubmit={save}>
+@@ -199,7 +311,7 @@
+       <Card.Header><Card.Title>History</Card.Title></Card.Header>
+       <Card.Content>
+         <ul class="divide-y text-sm">
+-          {#each milestones as m}
++          {#each mine as m}
+             <li class="flex justify-between py-2">
+               <span>{m.kind}{m.note ? `: ${m.note}` : ''}</span>
+               <span class="text-muted-foreground">{m.score ? `${m.score} · ` : ''}{m.recordedOn}</span>
+diff --git a/apps/dashboard/src/lib/features/scrybe/impact.svelte b/apps/dashboard/src/lib/features/scrybe/impact.svelte
+index cb600d0..1ebdce9 100644
+--- a/apps/dashboard/src/lib/features/scrybe/impact.svelte
++++ b/apps/dashboard/src/lib/features/scrybe/impact.svelte
+@@ -32,7 +32,7 @@
+       ['Completions', t.completions],
+       ['Completion rate (%)', pct(t.completions, t.enrollments)],
+       ['Certificates issued', t.certificates],
+-      ['Credit track participants', t.creditParticipants],
++      ['Credit track participants (who agreed to be counted)', t.creditParticipants],
+       ['Participants with higher score', data.scoreChange.improved],
+       ['Average score change', data.scoreChange.avgChange],
+       [],
+@@ -111,7 +111,7 @@
+         <Card.Header>
+           <Card.Title>Stipend-to-Credit outcomes</Card.Title>
+           <Card.Description
+-            >{t.creditParticipants} participants, {t.creditMilestones} milestones logged</Card.Description
++            >{t.creditParticipants} participants who agreed to be counted, {t.creditMilestones} milestones logged</Card.Description
+           >
+         </Card.Header>
+         <Card.Content class="space-y-4">
+-- 
+2.43.0
+

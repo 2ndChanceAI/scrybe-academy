@@ -1,0 +1,1140 @@
+From dd265566c649cbd2aab1bf03718f975966fe53dd Mon Sep 17 00:00:00 2001
+From: Scrybe Solutions <rj@scrybesolutions.com>
+Date: Sun, 8 Nov 2026 17:42:14 -0800
+Subject: [PATCH] Scrybe Academy: directory, credit tracker, impact dashboard,
+ Wix intake
+
+---
+ apps/api/src/app.ts                           |   2 +
+ apps/api/src/routes/scrybe/index.ts           | 228 ++++++++++++++++++
+ apps/dashboard/src/lib/features/scrybe/api.ts |  57 +++++
+ .../lib/features/scrybe/credit-tracker.svelte | 214 ++++++++++++++++
+ .../src/lib/features/scrybe/directory.svelte  | 156 ++++++++++++
+ .../src/lib/features/scrybe/impact.svelte     | 135 +++++++++++
+ .../features/ui/navigation/lms-navigation.ts  |  14 +-
+ .../features/ui/navigation/org-navigation.ts  |  21 +-
+ .../src/lib/utils/translations/en.json        |   4 +-
+ .../src/routes/(app)/lms/credit/+page.svelte  |  20 ++
+ .../routes/(app)/lms/directory/+page.svelte   |  20 ++
+ .../(app)/org/[slug]/credit/+page.svelte      |  20 ++
+ .../(app)/org/[slug]/directory/+page.svelte   |  20 ++
+ .../(app)/org/[slug]/impact/+page.svelte      |  20 ++
+ packages/utils/src/lms/lms-destinations.ts    |  16 ++
+ 15 files changed, 944 insertions(+), 3 deletions(-)
+ create mode 100644 apps/api/src/routes/scrybe/index.ts
+ create mode 100644 apps/dashboard/src/lib/features/scrybe/api.ts
+ create mode 100644 apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
+ create mode 100644 apps/dashboard/src/lib/features/scrybe/directory.svelte
+ create mode 100644 apps/dashboard/src/lib/features/scrybe/impact.svelte
+ create mode 100644 apps/dashboard/src/routes/(app)/lms/credit/+page.svelte
+ create mode 100644 apps/dashboard/src/routes/(app)/lms/directory/+page.svelte
+ create mode 100644 apps/dashboard/src/routes/(app)/org/[slug]/credit/+page.svelte
+ create mode 100644 apps/dashboard/src/routes/(app)/org/[slug]/directory/+page.svelte
+ create mode 100644 apps/dashboard/src/routes/(app)/org/[slug]/impact/+page.svelte
+
+diff --git a/apps/api/src/app.ts b/apps/api/src/app.ts
+index 741f804..c49b305 100644
+--- a/apps/api/src/app.ts
++++ b/apps/api/src/app.ts
+@@ -57,6 +57,7 @@ import { cohortRouter } from '@api/routes/cohort';
+ import { publicCourseRouter, orgSiteOgRouter } from '@api/routes/org-site';
+ import { publicWidgetsRouter } from '@api/routes/widgets';
+ import { reportRouter } from '@api/routes/report';
++import { scrybeRouter } from '@api/routes/scrybe';
+ import rateLimiter from '@api/middlewares/rate-limiter';
+ import { secureHeaders } from 'hono/secure-headers';
+ import { signupGuard } from '@api/middlewares/signup-guard';
+@@ -281,6 +282,7 @@ export const app = new Hono()
+   .route('/unsplash', unsplashRouter)
+   .route('/widgets', publicWidgetsRouter)
+   .route('/report', reportRouter)
++  .route('/scrybe', scrybeRouter)
+   .route('/internal', internalRouter)
+   .route('/agent', agentRouter)
+   .route('/oauth', oauthRouter)
+diff --git a/apps/api/src/routes/scrybe/index.ts b/apps/api/src/routes/scrybe/index.ts
+new file mode 100644
+index 0000000..126e961
+--- /dev/null
++++ b/apps/api/src/routes/scrybe/index.ts
+@@ -0,0 +1,228 @@
++/**
++ * Scrybe Academy extensions (Scrybe Solutions fork).
++ *
++ *  GET  /scrybe/directory       AAN directory: people in the org + listed organizations
++ *  POST /scrybe/directory/orgs  Admin: add an organization listing
++ *  GET  /scrybe/credit          Stipend-to-Credit milestones (admins see everyone, students see their own)
++ *  POST /scrybe/credit          Log a milestone for yourself
++ *  GET  /scrybe/impact          Admin: funder-ready numbers for the whole academy
++ *  POST /scrybe/wix/:siteName/enroll?key=...  Wix "Send HTTP request" -> course invite email
++ *
++ * Data model for credit tracking follows the goal -> progress note -> report
++ * pattern from KoNote (MIT, github.com/LogicalOutcomes/konote).
++ */
++import { z } from 'zod';
++import { sql } from 'drizzle-orm';
++import { zValidator } from '@hono/zod-validator';
++import { db } from '@cio/db/drizzle';
++import { Hono } from '@api/utils/hono';
++import { authMiddleware } from '@api/middlewares/auth';
++import { orgMemberMiddleware } from '@api/middlewares/org-member';
++import { orgAdminMiddleware } from '@api/middlewares/org-admin';
++import { createStudentInvite } from '@api/services/course/invite';
++
++const rows = <T>(r: unknown) => ((r as { rows?: T[] }).rows ?? (r as T[])) as T[];
++
++let ready: Promise<void> | null = null;
++function ensureTables() {
++  ready ??= (async () => {
++    await db.execute(sql`
++      create table if not exists scrybe_directory_listing (
++        id uuid primary key default gen_random_uuid(),
++        organization_id uuid not null,
++        name text not null,
++        kind text not null default 'Organization',
++        focus text,
++        city text,
++        website text,
++        created_at timestamptz not null default now()
++      )`);
++    await db.execute(sql`
++      create table if not exists scrybe_credit_milestone (
++        id uuid primary key default gen_random_uuid(),
++        organization_id uuid not null,
++        profile_id uuid not null,
++        kind text not null,
++        score int,
++        note text,
++        recorded_on date not null default current_date,
++        created_at timestamptz not null default now()
++      )`);
++  })();
++  return ready;
++}
++
++const ZListing = z.object({
++  name: z.string().min(2).max(120),
++  kind: z.enum(['Organization', 'Partner', 'Program']).default('Organization'),
++  focus: z.string().max(200).optional(),
++  city: z.string().max(80).optional(),
++  website: z.string().url().max(300).optional()
++});
++
++export const CREDIT_KINDS = [
++  'Pulled free credit reports',
++  'Disputed an error',
++  'Opened a credit-builder account',
++  'Six on-time payments',
++  'Score check-in'
++] as const;
++
++const ZMilestone = z.object({
++  kind: z.enum(CREDIT_KINDS),
++  score: z.number().int().min(300).max(850).optional(),
++  note: z.string().max(500).optional(),
++  recordedOn: z
++    .string()
++    .regex(/^\d{4}-\d{2}-\d{2}$/)
++    .optional()
++});
++
++const ZWixEnroll = z.object({
++  email: z.string().email(),
++  firstName: z.string().optional(),
++  lastName: z.string().optional(),
++  course: z.string().min(1)
++});
++
++export const scrybeRouter = new Hono()
++  .get('/directory', authMiddleware, orgMemberMiddleware, async (c) => {
++    await ensureTables();
++    const orgId = c.req.header('cio-org-id')!;
++    const people = rows<Record<string, unknown>>(
++      await db.execute(sql`
++        select p.id, coalesce(nullif(p.fullname,''), p.username) as name, p.avatar_url as "avatarUrl",
++               p.job_role as "jobRole", m.role_id as "roleId", m.created_at as "joinedAt"
++        from organizationmember m join profile p on p.id = m.profile_id
++        where m.organization_id = ${orgId} and coalesce(m.status::text,'ACTIVE') = 'ACTIVE'
++        order by m.created_at desc limit 500`)
++    );
++    const organizations = rows<Record<string, unknown>>(
++      await db.execute(sql`
++        select id, name, kind, focus, city, website from scrybe_directory_listing
++        where organization_id = ${orgId} order by name`)
++    );
++    return c.json({ success: true, data: { people, organizations } });
++  })
++  .post('/directory/orgs', authMiddleware, orgAdminMiddleware, zValidator('json', ZListing), async (c) => {
++    await ensureTables();
++    const orgId = c.req.header('cio-org-id')!;
++    const b = c.req.valid('json');
++    const [row] = rows<Record<string, unknown>>(
++      await db.execute(sql`
++        insert into scrybe_directory_listing (organization_id, name, kind, focus, city, website)
++        values (${orgId}, ${b.name}, ${b.kind}, ${b.focus ?? null}, ${b.city ?? null}, ${b.website ?? null})
++        returning id, name, kind, focus, city, website`)
++    );
++    return c.json({ success: true, data: row }, 201);
++  })
++  .get('/credit', authMiddleware, orgMemberMiddleware, async (c) => {
++    await ensureTables();
++    const orgId = c.req.header('cio-org-id')!;
++    const user = c.get('user') as { id: string };
++    const roles = (c.get('orgRoles') as Record<string, number> | undefined) ?? {};
++    const isAdmin = roles[orgId] === 1 || roles[orgId] === 2;
++    const data = rows<Record<string, unknown>>(
++      await db.execute(sql`
++        select m.id, m.kind, m.score, m.note, m.recorded_on as "recordedOn",
++               m.profile_id as "profileId", coalesce(nullif(p.fullname,''), p.username) as name
++        from scrybe_credit_milestone m join profile p on p.id = m.profile_id
++        where m.organization_id = ${orgId} ${isAdmin ? sql`` : sql`and m.profile_id = ${user.id}`}
++        order by m.recorded_on desc, m.created_at desc limit 1000`)
++    );
++    return c.json({ success: true, data: { isAdmin, kinds: CREDIT_KINDS, milestones: data } });
++  })
++  .post('/credit', authMiddleware, orgMemberMiddleware, zValidator('json', ZMilestone), async (c) => {
++    await ensureTables();
++    const orgId = c.req.header('cio-org-id')!;
++    const user = c.get('user') as { id: string };
++    const b = c.req.valid('json');
++    const [row] = rows<Record<string, unknown>>(
++      await db.execute(sql`
++        insert into scrybe_credit_milestone (organization_id, profile_id, kind, score, note, recorded_on)
++        values (${orgId}, ${user.id}, ${b.kind}, ${b.score ?? null}, ${b.note ?? null}, ${b.recordedOn ?? sql`current_date`})
++        returning id, kind, score, note, recorded_on as "recordedOn"`)
++    );
++    return c.json({ success: true, data: row }, 201);
++  })
++  .get('/impact', authMiddleware, orgAdminMiddleware, async (c) => {
++    await ensureTables();
++    const orgId = c.req.header('cio-org-id')!;
++    const [totals] = rows<Record<string, number>>(
++      await db.execute(sql`
++        with courses as (
++          select c.id, c.title, c.group_id from course c join "group" g on g.id = c.group_id
++          where g.organization_id = ${orgId} and coalesce(c.status,'ACTIVE') <> 'DELETED'
++        ), students as (
++          select gm.* from groupmember gm join courses c on c.group_id = gm.group_id where gm.role_id = 3
++        )
++        select
++          (select count(*) from organizationmember where organization_id = ${orgId})::int as "members",
++          (select count(*) from courses)::int as "courses",
++          (select count(*) from students)::int as "enrollments",
++          (select count(*) from students where completed_at is not null)::int as "completions",
++          (select count(*) from students where certificate_earned_at is not null)::int as "certificates",
++          (select count(distinct profile_id) from scrybe_credit_milestone where organization_id = ${orgId})::int as "creditParticipants",
++          (select count(*) from scrybe_credit_milestone where organization_id = ${orgId})::int as "creditMilestones"`)
++    );
++    const perCourse = rows<Record<string, unknown>>(
++      await db.execute(sql`
++        select c.title,
++          count(gm.id) filter (where gm.role_id = 3)::int as enrolled,
++          count(gm.id) filter (where gm.role_id = 3 and gm.completed_at is not null)::int as completed
++        from course c join "group" g on g.id = c.group_id
++        left join groupmember gm on gm.group_id = c.group_id
++        where g.organization_id = ${orgId} and coalesce(c.status,'ACTIVE') <> 'DELETED'
++        group by c.id, c.title order by enrolled desc`)
++    );
++    const scoreChange = rows<Record<string, number>>(
++      await db.execute(sql`
++        with s as (
++          select profile_id,
++            (array_agg(score order by recorded_on asc) filter (where score is not null))[1] as first_score,
++            (array_agg(score order by recorded_on desc) filter (where score is not null))[1] as last_score
++          from scrybe_credit_milestone where organization_id = ${orgId} group by profile_id
++        )
++        select count(*) filter (where last_score > first_score)::int as improved,
++               coalesce(round(avg(last_score - first_score)),0)::int as "avgChange"
++        from s where first_score is not null and last_score is not null`)
++    )[0];
++    const byKind = rows<Record<string, unknown>>(
++      await db.execute(sql`
++        select kind, count(distinct profile_id)::int as people from scrybe_credit_milestone
++        where organization_id = ${orgId} group by kind`)
++    );
++    return c.json({ success: true, data: { totals, perCourse, scoreChange, byKind } });
++  })
++  .post('/wix/:siteName/enroll', zValidator('json', ZWixEnroll), async (c) => {
++    const key = process.env.SCRYBE_WIX_KEY;
++    if (!key || c.req.query('key') !== key) {
++      return c.json({ success: false, error: 'UNAUTHORIZED' }, 401);
++    }
++    const b = c.req.valid('json');
++    const siteName = c.req.param('siteName');
++    const [course] = rows<{ id: string; owner: string }>(
++      await db.execute(sql`
++        select c.id,
++          (select m.profile_id from organizationmember m where m.organization_id = o.id and m.role_id = 1
++             order by m.created_at limit 1) as owner
++        from course c join "group" g on g.id = c.group_id join organization o on o.id = g.organization_id
++        where o."siteName" = ${siteName}
++          and (c.slug = ${b.course} or lower(c.title) = lower(${b.course}) or c.id::text = ${b.course})
++        limit 1`)
++    );
++    if (!course?.owner) return c.json({ success: false, error: 'COURSE_NOT_FOUND' }, 404);
++    const invite = await createStudentInvite(
++      course.id,
++      course.owner,
++      {
++        preset: 'ONE_TIME_24H',
++        allowedEmails: [b.email],
++        recipientEmails: [b.email],
++        sendEmail: true,
++        metadata: { source: 'wix', firstName: b.firstName, lastName: b.lastName }
++      } as never,
++      'public_api'
++    );
++    return c.json({ success: true, data: invite }, 201);
++  });
+diff --git a/apps/dashboard/src/lib/features/scrybe/api.ts b/apps/dashboard/src/lib/features/scrybe/api.ts
+new file mode 100644
+index 0000000..33c3d1c
+--- /dev/null
++++ b/apps/dashboard/src/lib/features/scrybe/api.ts
+@@ -0,0 +1,57 @@
++// Small fetch helper for the Scrybe Academy API routes (/scrybe/*).
++import { get } from 'svelte/store';
++import { currentOrg } from '$lib/utils/store/org';
++import { getRequestBaseUrl } from '$lib/utils/services/api';
++
++export async function scrybeApi<T>(path: string, init: RequestInit = {}): Promise<T> {
++  const org = get(currentOrg);
++  const res = await fetch(`${getRequestBaseUrl()}/scrybe${path}`, {
++    ...init,
++    credentials: 'include',
++    headers: {
++      'content-type': 'application/json',
++      'cio-org-id': org?.id ?? '',
++      ...(init.headers ?? {})
++    }
++  });
++  const body = await res.json().catch(() => ({}));
++  if (!res.ok || body?.success === false) {
++    throw new Error(body?.error ?? `Request failed (${res.status})`);
++  }
++  return body.data as T;
++}
++
++export type Person = {
++  id: string;
++  name: string;
++  avatarUrl: string | null;
++  jobRole: string | null;
++  roleId: string;
++  joinedAt: string;
++};
++export type Listing = {
++  id: string;
++  name: string;
++  kind: string;
++  focus: string | null;
++  city: string | null;
++  website: string | null;
++};
++export type Milestone = {
++  id: string;
++  kind: string;
++  score: number | null;
++  note: string | null;
++  recordedOn: string;
++  profileId?: string;
++  name?: string;
++};
++export type Impact = {
++  totals: Record<
++    'members' | 'courses' | 'enrollments' | 'completions' | 'certificates' | 'creditParticipants' | 'creditMilestones',
++    number
++  >;
++  perCourse: { title: string; enrolled: number; completed: number }[];
++  scoreChange: { improved: number; avgChange: number };
++  byKind: { kind: string; people: number }[];
++};
+diff --git a/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte b/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
+new file mode 100644
+index 0000000..f659d93
+--- /dev/null
++++ b/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
+@@ -0,0 +1,214 @@
++<script lang="ts">
++  import * as Card from '@cio/ui/base/card';
++  import { Button } from '@cio/ui/base/button';
++  import { Input } from '@cio/ui/base/input';
++  import { currentOrg } from '$lib/utils/store/org';
++  import { scrybeApi, type Milestone } from './api';
++
++  interface Props {
++    adminView?: boolean;
++  }
++  let { adminView = false }: Props = $props();
++
++  let milestones: Milestone[] = $state([]);
++  let kinds: string[] = $state([]);
++  let isAdmin = $state(false);
++  let error = $state('');
++  let saving = $state(false);
++  let form = $state({ kind: '', score: '', note: '', recordedOn: new Date().toISOString().slice(0, 10) });
++
++  async function load() {
++    try {
++      const d = await scrybeApi<{ isAdmin: boolean; kinds: string[]; milestones: Milestone[] }>('/credit');
++      milestones = d.milestones;
++      kinds = d.kinds;
++      isAdmin = d.isAdmin;
++      if (!form.kind) form.kind = kinds[0];
++    } catch (e) {
++      error = (e as Error).message;
++    }
++  }
++
++  let loadedFor = '';
++  $effect(() => {
++    const id = $currentOrg?.id;
++    if (id && id !== loadedFor) {
++      loadedFor = id;
++      load();
++    }
++  });
++
++  async function save(e: SubmitEvent) {
++    e.preventDefault();
++    saving = true;
++    error = '';
++    try {
++      await scrybeApi('/credit', {
++        method: 'POST',
++        body: JSON.stringify({
++          kind: form.kind,
++          score: form.score ? Number(form.score) : undefined,
++          note: form.note || undefined,
++          recordedOn: form.recordedOn
++        })
++      });
++      form = { ...form, score: '', note: '' };
++      await load();
++    } catch (err) {
++      error = (err as Error).message;
++    } finally {
++      saving = false;
++    }
++  }
++
++  const mine = $derived(adminView ? [] : milestones);
++  const scores = $derived(
++    [...mine].filter((m) => m.score != null).sort((a, b) => a.recordedOn.localeCompare(b.recordedOn))
++  );
++  const done = $derived(new Set(mine.map((m) => m.kind)));
++
++  // Admin roll-up: one row per participant
++  const participants = $derived.by(() => {
++    const map = new Map<
++      string,
++      { name: string; first?: number; last?: number; steps: Set<string>; lastDate: string }
++    >();
++    for (const m of [...milestones].sort((a, b) => a.recordedOn.localeCompare(b.recordedOn))) {
++      const key = m.profileId ?? 'me';
++      const p = map.get(key) ?? { name: m.name ?? 'Participant', steps: new Set<string>(), lastDate: m.recordedOn };
++      p.steps.add(m.kind);
++      p.lastDate = m.recordedOn;
++      if (m.score != null) {
++        p.first ??= m.score;
++        p.last = m.score;
++      }
++      map.set(key, p);
++    }
++    return [...map.values()];
++  });
++
++  // Simple sparkline for the participant's own score history
++  const W = 520,
++    H = 140,
++    PAD = 24;
++  const path = $derived.by(() => {
++    if (scores.length < 2) return '';
++    const xs = scores.map((_, i) => PAD + (i * (W - 2 * PAD)) / (scores.length - 1));
++    const lo = Math.min(...scores.map((s) => s.score!)) - 20;
++    const hi = Math.max(...scores.map((s) => s.score!)) + 20;
++    const ys = scores.map((s) => H - PAD - ((s.score! - lo) / (hi - lo)) * (H - 2 * PAD));
++    return xs.map((x, i) => `${i ? 'L' : 'M'}${x},${ys[i]}`).join(' ');
++  });
++</script>
++
++<div class="space-y-6">
++  {#if error}<p class="text-sm text-red-600">{error}</p>{/if}
++
++  {#if adminView}
++    <Card.Root>
++      <Card.Header>
++        <Card.Title>Participants</Card.Title>
++        <Card.Description>Everyone logging milestones in the Stipend-to-Credit Track.</Card.Description>
++      </Card.Header>
++      <Card.Content>
++        <table class="w-full text-sm">
++          <thead class="text-muted-foreground text-left">
++            <tr
++              ><th class="py-2">Participant</th><th>Steps done</th><th>First score</th><th>Latest score</th><th
++                >Change</th
++              ><th>Last update</th></tr
++            >
++          </thead>
++          <tbody>
++            {#each participants as p}
++              <tr class="border-t">
++                <td class="py-2 font-medium">{p.name}</td>
++                <td>{p.steps.size} of {kinds.length}</td>
++                <td>{p.first ?? '-'}</td>
++                <td>{p.last ?? '-'}</td>
++                <td class={p.first != null && p.last != null && p.last > p.first ? 'font-semibold text-green-700' : ''}>
++                  {p.first != null && p.last != null ? (p.last - p.first >= 0 ? '+' : '') + (p.last - p.first) : '-'}
++                </td>
++                <td>{p.lastDate}</td>
++              </tr>
++            {:else}
++              <tr><td colspan="6" class="text-muted-foreground py-4">No milestones logged yet.</td></tr>
++            {/each}
++          </tbody>
++        </table>
++      </Card.Content>
++    </Card.Root>
++  {:else}
++    <div class="grid grid-cols-1 gap-4 lg:grid-cols-5">
++      <Card.Root class="lg:col-span-3">
++        <Card.Header>
++          <Card.Title>Your path</Card.Title>
++          <Card.Description>Five steps from stipend to credit. Log each one as you finish it.</Card.Description>
++        </Card.Header>
++        <Card.Content>
++          <ol class="space-y-3">
++            {#each kinds as k, i}
++              <li class="flex items-center gap-3">
++                <span
++                  class="grid size-8 place-items-center rounded-full border text-sm font-semibold"
++                  style={done.has(k) ? 'background:var(--primary);color:var(--primary-foreground)' : ''}
++                >
++                  {done.has(k) ? '✓' : i + 1}
++                </span>
++                <span class={done.has(k) ? 'font-medium' : 'text-muted-foreground'}>{k}</span>
++              </li>
++            {/each}
++          </ol>
++          {#if path}
++            <p class="mt-6 mb-1 text-sm font-medium">Score over time</p>
++            <svg viewBox="0 0 {W} {H}" class="w-full max-w-xl">
++              <path d={path} fill="none" stroke="var(--primary)" stroke-width="3" />
++              {#each scores as s, i}
++                <text
++                  x={PAD + (i * (W - 2 * PAD)) / (scores.length - 1)}
++                  y={H - 4}
++                  text-anchor="middle"
++                  class="fill-current text-[10px] opacity-60">{s.score}</text
++                >
++              {/each}
++            </svg>
++          {/if}
++        </Card.Content>
++      </Card.Root>
++
++      <Card.Root class="lg:col-span-2">
++        <Card.Header>
++          <Card.Title>Log a milestone</Card.Title>
++          <Card.Description>Only you and program staff can see this.</Card.Description>
++        </Card.Header>
++        <Card.Content>
++          <form class="space-y-3" onsubmit={save}>
++            <select class="w-full rounded-md border px-3 py-2 text-sm" bind:value={form.kind}>
++              {#each kinds as k}<option>{k}</option>{/each}
++            </select>
++            <Input type="number" min="300" max="850" placeholder="Credit score (optional)" bind:value={form.score} />
++            <Input type="date" bind:value={form.recordedOn} />
++            <Input placeholder="Note (optional)" bind:value={form.note} />
++            <Button type="submit" disabled={saving}>{saving ? 'Saving...' : 'Save milestone'}</Button>
++          </form>
++        </Card.Content>
++      </Card.Root>
++    </div>
++
++    <Card.Root>
++      <Card.Header><Card.Title>History</Card.Title></Card.Header>
++      <Card.Content>
++        <ul class="divide-y text-sm">
++          {#each milestones as m}
++            <li class="flex justify-between py-2">
++              <span>{m.kind}{m.note ? `: ${m.note}` : ''}</span>
++              <span class="text-muted-foreground">{m.score ? `${m.score} · ` : ''}{m.recordedOn}</span>
++            </li>
++          {:else}
++            <li class="text-muted-foreground py-2">Nothing logged yet.</li>
++          {/each}
++        </ul>
++      </Card.Content>
++    </Card.Root>
++  {/if}
++</div>
+diff --git a/apps/dashboard/src/lib/features/scrybe/directory.svelte b/apps/dashboard/src/lib/features/scrybe/directory.svelte
+new file mode 100644
+index 0000000..726d5a0
+--- /dev/null
++++ b/apps/dashboard/src/lib/features/scrybe/directory.svelte
+@@ -0,0 +1,156 @@
++<script lang="ts">
++  import * as Card from '@cio/ui/base/card';
++  import { Button } from '@cio/ui/base/button';
++  import { Input } from '@cio/ui/base/input';
++  import { currentOrg, isOrgAdmin } from '$lib/utils/store/org';
++  import { scrybeApi, type Listing, type Person } from './api';
++
++  let people: Person[] = $state([]);
++  let organizations: Listing[] = $state([]);
++  let query = $state('');
++  let tab: 'people' | 'organizations' = $state('organizations');
++  let error = $state('');
++  let form = $state({ name: '', kind: 'Organization', focus: '', city: '', website: '' });
++  let saving = $state(false);
++
++  const roleLabel: Record<string, string> = { '1': 'Admin', '2': 'Facilitator', '3': 'Member' };
++  const q = $derived(query.trim().toLowerCase());
++  const shownPeople = $derived(people.filter((p) => !q || p.name?.toLowerCase().includes(q)));
++  const shownOrgs = $derived(
++    organizations.filter((o) => !q || [o.name, o.focus, o.city].some((v) => v?.toLowerCase().includes(q)))
++  );
++
++  async function load() {
++    try {
++      const data = await scrybeApi<{ people: Person[]; organizations: Listing[] }>('/directory');
++      people = data.people;
++      organizations = data.organizations;
++    } catch (e) {
++      error = (e as Error).message;
++    }
++  }
++
++  async function addListing(e: SubmitEvent) {
++    e.preventDefault();
++    saving = true;
++    try {
++      const body = Object.fromEntries(Object.entries(form).filter(([, v]) => v));
++      await scrybeApi('/directory/orgs', { method: 'POST', body: JSON.stringify(body) });
++      form = { name: '', kind: 'Organization', focus: '', city: '', website: '' };
++      await load();
++    } catch (err) {
++      error = (err as Error).message;
++    } finally {
++      saving = false;
++    }
++  }
++
++  let loadedFor = '';
++  $effect(() => {
++    const id = $currentOrg?.id;
++    if (id && id !== loadedFor) {
++      loadedFor = id;
++      load();
++    }
++  });
++
++  const initials = (n: string) =>
++    (n || '?')
++      .split(' ')
++      .map((s) => s[0])
++      .slice(0, 2)
++      .join('')
++      .toUpperCase();
++</script>
++
++<div class="space-y-6">
++  <div class="flex flex-wrap items-center gap-3">
++    <div class="flex rounded-md border p-1">
++      <button
++        class="rounded px-4 py-1.5 text-sm"
++        style={tab === 'organizations' ? 'background:var(--primary);color:var(--primary-foreground)' : ''}
++        onclick={() => (tab = 'organizations')}>Organizations ({organizations.length})</button
++      >
++      <button
++        class="rounded px-4 py-1.5 text-sm"
++        style={tab === 'people' ? 'background:var(--primary);color:var(--primary-foreground)' : ''}
++        onclick={() => (tab = 'people')}>People ({people.length})</button
++      >
++    </div>
++    <div class="w-full max-w-xs"><Input placeholder="Search name, focus, or city" bind:value={query} /></div>
++  </div>
++
++  {#if error}<p class="text-sm text-red-600">{error}</p>{/if}
++
++  {#if tab === 'organizations'}
++    <div class="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
++      {#each shownOrgs as o (o.id)}
++        <Card.Root>
++          <Card.Header>
++            <span class="text-xs font-semibold tracking-wide uppercase" style="color:var(--primary)">{o.kind}</span>
++            <Card.Title class="text-lg">{o.name}</Card.Title>
++            {#if o.focus}<Card.Description>{o.focus}</Card.Description>{/if}
++          </Card.Header>
++          <Card.Content class="text-muted-foreground flex items-center justify-between text-sm">
++            <span>{o.city ?? ''}</span>
++            {#if o.website}<a
++                class="underline"
++                style="color:var(--primary)"
++                href={o.website}
++                target="_blank"
++                rel="noopener">Website</a
++              >{/if}
++          </Card.Content>
++        </Card.Root>
++      {:else}
++        <p class="text-muted-foreground text-sm">No organizations listed yet.</p>
++      {/each}
++    </div>
++
++    {#if $isOrgAdmin}
++      <Card.Root class="max-w-2xl">
++        <Card.Header>
++          <Card.Title>Add an organization</Card.Title>
++          <Card.Description>List a partner or member organization in the Advocacy and Access Network.</Card.Description>
++        </Card.Header>
++        <Card.Content>
++          <form class="grid grid-cols-1 gap-3 sm:grid-cols-2" onsubmit={addListing}>
++            <Input placeholder="Organization name" bind:value={form.name} required />
++            <select class="rounded-md border px-3 py-2 text-sm" bind:value={form.kind}>
++              <option>Organization</option><option>Partner</option><option>Program</option>
++            </select>
++            <Input placeholder="Focus (e.g. reentry housing)" bind:value={form.focus} />
++            <Input placeholder="City" bind:value={form.city} />
++            <Input class="sm:col-span-2" placeholder="Website (https://...)" bind:value={form.website} />
++            <div class="sm:col-span-2">
++              <Button type="submit" disabled={saving}>{saving ? 'Saving...' : 'Add to directory'}</Button>
++            </div>
++          </form>
++        </Card.Content>
++      </Card.Root>
++    {/if}
++  {:else}
++    <div class="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
++      {#each shownPeople as p (p.id)}
++        <div class="flex items-center gap-3 rounded-lg border p-4">
++          {#if p.avatarUrl}
++            <img src={p.avatarUrl} alt="" class="size-11 rounded-full object-cover" />
++          {:else}
++            <div
++              class="grid size-11 place-items-center rounded-full text-sm font-semibold"
++              style="background:var(--primary);color:var(--primary-foreground)"
++            >
++              {initials(p.name)}
++            </div>
++          {/if}
++          <div>
++            <p class="font-medium">{p.name}</p>
++            <p class="text-muted-foreground text-xs">{p.jobRole ?? roleLabel[String(p.roleId)] ?? 'Member'}</p>
++          </div>
++        </div>
++      {:else}
++        <p class="text-muted-foreground text-sm">No people yet.</p>
++      {/each}
++    </div>
++  {/if}
++</div>
+diff --git a/apps/dashboard/src/lib/features/scrybe/impact.svelte b/apps/dashboard/src/lib/features/scrybe/impact.svelte
+new file mode 100644
+index 0000000..d062783
+--- /dev/null
++++ b/apps/dashboard/src/lib/features/scrybe/impact.svelte
+@@ -0,0 +1,135 @@
++<script lang="ts">
++  import * as Card from '@cio/ui/base/card';
++  import { Button } from '@cio/ui/base/button';
++  import { currentOrg } from '$lib/utils/store/org';
++  import { scrybeApi, type Impact } from './api';
++
++  let data: Impact | null = $state(null);
++  let error = $state('');
++
++  let loadedFor = '';
++  $effect(() => {
++    const id = $currentOrg?.id;
++    if (id && id !== loadedFor) {
++      loadedFor = id;
++      scrybeApi<Impact>('/impact')
++        .then((d) => (data = d))
++        .catch((e) => (error = e.message));
++    }
++  });
++
++  const pct = (a: number, b: number) => (b ? Math.round((a / b) * 100) : 0);
++  const asOf = new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
++
++  function downloadCsv() {
++    if (!data) return;
++    const t = data.totals;
++    const lines = [
++      ['Metric', 'Value'],
++      ['Members', t.members],
++      ['Workshops and courses', t.courses],
++      ['Enrollments', t.enrollments],
++      ['Completions', t.completions],
++      ['Completion rate (%)', pct(t.completions, t.enrollments)],
++      ['Certificates issued', t.certificates],
++      ['Credit track participants', t.creditParticipants],
++      ['Participants with higher score', data.scoreChange.improved],
++      ['Average score change', data.scoreChange.avgChange],
++      [],
++      ['Course', 'Enrolled', 'Completed'],
++      ...data.perCourse.map((c) => [c.title, c.enrolled, c.completed])
++    ];
++    const blob = new Blob([lines.map((l) => l.join(',')).join('\n')], { type: 'text/csv' });
++    const a = document.createElement('a');
++    a.href = URL.createObjectURL(blob);
++    a.download = `impact-report-${new Date().toISOString().slice(0, 10)}.csv`;
++    a.click();
++  }
++</script>
++
++{#if error}
++  <p class="text-sm text-red-600">{error}</p>
++{:else if !data}
++  <p class="text-muted-foreground text-sm">Loading...</p>
++{:else}
++  {@const t = data.totals}
++  {@const maxEnrolled = Math.max(1, ...data.perCourse.map((c) => c.enrolled))}
++  <div class="space-y-6">
++    <div class="flex flex-wrap items-center justify-between gap-3">
++      <p class="text-muted-foreground text-sm">As of {asOf}. Share this view or download it for funder reports.</p>
++      <Button variant="outline" onclick={downloadCsv}>Download CSV</Button>
++    </div>
++
++    <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
++      {#each [['People reached', t.members, 'members in the academy'], ['Enrollments', t.enrollments, `across ${t.courses} workshops`], ['Completion rate', `${pct(t.completions, t.enrollments)}%`, `${t.completions} finished`], ['Certificates', t.certificates, 'issued']] as [label, value, sub]}
++        <Card.Root>
++          <Card.Header>
++            <Card.Description>{label}</Card.Description>
++            <Card.Title class="text-3xl">{value}</Card.Title>
++            <p class="text-muted-foreground text-xs">{sub}</p>
++          </Card.Header>
++        </Card.Root>
++      {/each}
++    </div>
++
++    <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
++      <Card.Root>
++        <Card.Header>
++          <Card.Title>Workshops: enrolled and completed</Card.Title>
++        </Card.Header>
++        <Card.Content class="space-y-4">
++          {#each data.perCourse as c}
++            <div>
++              <div class="mb-1 flex justify-between text-sm">
++                <span class="font-medium">{c.title}</span>
++                <span class="text-muted-foreground">{c.completed} of {c.enrolled}</span>
++              </div>
++              <div class="relative h-3 overflow-hidden rounded-full" style="background:#eef0ee">
++                <div
++                  class="absolute inset-y-0 left-0 rounded-full"
++                  style="background:color-mix(in oklab, var(--primary) 30%, white);width:{(c.enrolled / maxEnrolled) *
++                    100}%"
++                ></div>
++                <div
++                  class="absolute inset-y-0 left-0 rounded-full"
++                  style="background:var(--primary);width:{(c.completed / maxEnrolled) * 100}%"
++                ></div>
++              </div>
++            </div>
++          {/each}
++          <p class="text-muted-foreground text-xs">Light bar = enrolled, dark bar = completed.</p>
++        </Card.Content>
++      </Card.Root>
++
++      <Card.Root>
++        <Card.Header>
++          <Card.Title>Stipend-to-Credit outcomes</Card.Title>
++          <Card.Description
++            >{t.creditParticipants} participants, {t.creditMilestones} milestones logged</Card.Description
++          >
++        </Card.Header>
++        <Card.Content class="space-y-4">
++          <div class="grid grid-cols-2 gap-4">
++            <div class="rounded-lg border p-4">
++              <p class="text-muted-foreground text-xs">Raised their score</p>
++              <p class="text-2xl font-semibold">{data.scoreChange.improved}</p>
++            </div>
++            <div class="rounded-lg border p-4">
++              <p class="text-muted-foreground text-xs">Average change</p>
++              <p class="text-2xl font-semibold">
++                {data.scoreChange.avgChange >= 0 ? '+' : ''}{data.scoreChange.avgChange} pts
++              </p>
++            </div>
++          </div>
++          {#each data.byKind as k}
++            <div class="flex justify-between border-b pb-2 text-sm">
++              <span>{k.kind}</span><span class="font-medium">{k.people} {k.people === 1 ? 'person' : 'people'}</span>
++            </div>
++          {:else}
++            <p class="text-muted-foreground text-sm">No credit milestones yet.</p>
++          {/each}
++        </Card.Content>
++      </Card.Root>
++    </div>
++  </div>
++{/if}
+diff --git a/apps/dashboard/src/lib/features/ui/navigation/lms-navigation.ts b/apps/dashboard/src/lib/features/ui/navigation/lms-navigation.ts
+index b2fa348..483f646 100644
+--- a/apps/dashboard/src/lib/features/ui/navigation/lms-navigation.ts
++++ b/apps/dashboard/src/lib/features/ui/navigation/lms-navigation.ts
+@@ -6,7 +6,9 @@ import {
+   ExploreIcon,
+   GoalIcon,
+   HomeIcon,
+-  SettingsIcon
++  SettingsIcon,
++  PeopleIcon,
++  ChartColumnIcon
+ } from '@cio/ui/custom/moving-icons';
+ 
+ import type { AccountOrg } from '$features/app/types';
+@@ -64,6 +66,8 @@ export const LMS_DESTINATION_ICONS: Record<LmsDestinationKey, Component> = {
+   cohorts: GoalIcon,
+   exercises: ExerciseIcon,
+   community: CommunityIcon,
++  directory: PeopleIcon,
++  credit: ChartColumnIcon,
+   settings: SettingsIcon
+ };
+ 
+@@ -103,6 +107,14 @@ const LMS_NAV_UI_META: Record<LmsDestinationKey, LmsNavUiMeta> = {
+       }
+     ]
+   },
++  directory: {
++    icon: LMS_DESTINATION_ICONS.directory,
++    matchPattern: '^/lms/directory(/.*)?$'
++  },
++  credit: {
++    icon: LMS_DESTINATION_ICONS.credit,
++    matchPattern: '^/lms/credit(/.*)?$'
++  },
+   settings: {
+     icon: LMS_DESTINATION_ICONS.settings,
+     useHashUrl: true,
+diff --git a/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts b/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts
+index 774be3f..b8c29b7 100644
+--- a/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts
++++ b/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts
+@@ -118,13 +118,25 @@ export const baseNavConfig: NavItemConfig[] = [
+     path: '/stats',
+     icon: ChartColumnIcon,
+     useHashUrl: true,
+-    matchPattern: '^/org/[^/]+/(analytics|compliance)(/.*)?$',
++    matchPattern: '^/org/[^/]+/(analytics|compliance|impact|credit)(/.*)?$',
+     items: [
+       {
+         titleKey: 'org_navigation.analytics',
+         path: '/analytics',
+         matchPattern: '^/org/[^/]+/analytics(/.*)?$'
+       },
++      {
++        titleKey: 'Impact',
++        path: '/impact',
++        requiresAdmin: true,
++        matchPattern: '^/org/[^/]+/impact(/.*)?$'
++      },
++      {
++        titleKey: 'Credit Tracker',
++        path: '/credit',
++        requiresAdmin: true,
++        matchPattern: '^/org/[^/]+/credit(/.*)?$'
++      },
+       {
+         titleKey: 'org_navigation.compliance',
+         path: '/compliance',
+@@ -190,6 +202,13 @@ export const baseNavConfig: NavItemConfig[] = [
+     upgradeResource: 'students',
+     matchPattern: '^/org/[^/]+/audience(/.*)?$' // Matches nested routes
+   },
++  {
++    group: 'people',
++    titleKey: 'Directory',
++    path: '/directory',
++    icon: PeopleIcon,
++    matchPattern: '^/org/[^/]+/directory(/.*)?$'
++  },
+   {
+     group: 'people',
+     titleKey: 'org_navigation.community',
+diff --git a/apps/dashboard/src/lib/utils/translations/en.json b/apps/dashboard/src/lib/utils/translations/en.json
+index 815d858..b77d471 100644
+--- a/apps/dashboard/src/lib/utils/translations/en.json
++++ b/apps/dashboard/src/lib/utils/translations/en.json
+@@ -5130,7 +5130,9 @@
+     "explore": "Explore",
+     "help": "Help",
+     "settings": "Settings",
+-    "cohorts": "Cohorts"
++    "cohorts": "Cohorts",
++    "directory": "Directory",
++    "credit": "Credit Journey"
+   },
+   "lms": {
+     "view_landing_page": "Home"
+diff --git a/apps/dashboard/src/routes/(app)/lms/credit/+page.svelte b/apps/dashboard/src/routes/(app)/lms/credit/+page.svelte
+new file mode 100644
+index 0000000..7e0d830
+--- /dev/null
++++ b/apps/dashboard/src/routes/(app)/lms/credit/+page.svelte
+@@ -0,0 +1,20 @@
++<script lang="ts">
++  import * as Page from '@cio/ui/base/page';
++  import CreditTracker from '$lib/features/scrybe/credit-tracker.svelte';
++</script>
++
++<svelte:head><title>Credit Journey - Scrybe Academy</title></svelte:head>
++
++<Page.Root class="w-full">
++  <Page.Header>
++    <Page.HeaderContent>
++      <Page.Title>Credit Journey</Page.Title>
++      <p class="ui:text-muted-foreground text-sm">Track your Stipend-to-Credit progress, one milestone at a time.</p>
++    </Page.HeaderContent>
++  </Page.Header>
++  <Page.Body>
++    {#snippet child()}
++      <CreditTracker />
++    {/snippet}
++  </Page.Body>
++</Page.Root>
+diff --git a/apps/dashboard/src/routes/(app)/lms/directory/+page.svelte b/apps/dashboard/src/routes/(app)/lms/directory/+page.svelte
+new file mode 100644
+index 0000000..48e4d4d
+--- /dev/null
++++ b/apps/dashboard/src/routes/(app)/lms/directory/+page.svelte
+@@ -0,0 +1,20 @@
++<script lang="ts">
++  import * as Page from '@cio/ui/base/page';
++  import Directory from '$lib/features/scrybe/directory.svelte';
++</script>
++
++<svelte:head><title>Directory - Scrybe Academy</title></svelte:head>
++
++<Page.Root class="w-full">
++  <Page.Header>
++    <Page.HeaderContent>
++      <Page.Title>Directory</Page.Title>
++      <p class="ui:text-muted-foreground text-sm">People and organizations in the Advocacy and Access Network.</p>
++    </Page.HeaderContent>
++  </Page.Header>
++  <Page.Body>
++    {#snippet child()}
++      <Directory />
++    {/snippet}
++  </Page.Body>
++</Page.Root>
+diff --git a/apps/dashboard/src/routes/(app)/org/[slug]/credit/+page.svelte b/apps/dashboard/src/routes/(app)/org/[slug]/credit/+page.svelte
+new file mode 100644
+index 0000000..1992516
+--- /dev/null
++++ b/apps/dashboard/src/routes/(app)/org/[slug]/credit/+page.svelte
+@@ -0,0 +1,20 @@
++<script lang="ts">
++  import * as Page from '@cio/ui/base/page';
++  import CreditTracker from '$lib/features/scrybe/credit-tracker.svelte';
++</script>
++
++<svelte:head><title>Credit Tracker - Scrybe Academy</title></svelte:head>
++
++<Page.Root class="w-full">
++  <Page.Header>
++    <Page.HeaderContent>
++      <Page.Title>Credit Tracker</Page.Title>
++      <p class="ui:text-muted-foreground text-sm">Stipend-to-Credit progress for every participant.</p>
++    </Page.HeaderContent>
++  </Page.Header>
++  <Page.Body>
++    {#snippet child()}
++      <CreditTracker adminView />
++    {/snippet}
++  </Page.Body>
++</Page.Root>
+diff --git a/apps/dashboard/src/routes/(app)/org/[slug]/directory/+page.svelte b/apps/dashboard/src/routes/(app)/org/[slug]/directory/+page.svelte
+new file mode 100644
+index 0000000..48e4d4d
+--- /dev/null
++++ b/apps/dashboard/src/routes/(app)/org/[slug]/directory/+page.svelte
+@@ -0,0 +1,20 @@
++<script lang="ts">
++  import * as Page from '@cio/ui/base/page';
++  import Directory from '$lib/features/scrybe/directory.svelte';
++</script>
++
++<svelte:head><title>Directory - Scrybe Academy</title></svelte:head>
++
++<Page.Root class="w-full">
++  <Page.Header>
++    <Page.HeaderContent>
++      <Page.Title>Directory</Page.Title>
++      <p class="ui:text-muted-foreground text-sm">People and organizations in the Advocacy and Access Network.</p>
++    </Page.HeaderContent>
++  </Page.Header>
++  <Page.Body>
++    {#snippet child()}
++      <Directory />
++    {/snippet}
++  </Page.Body>
++</Page.Root>
+diff --git a/apps/dashboard/src/routes/(app)/org/[slug]/impact/+page.svelte b/apps/dashboard/src/routes/(app)/org/[slug]/impact/+page.svelte
+new file mode 100644
+index 0000000..aaf51d5
+--- /dev/null
++++ b/apps/dashboard/src/routes/(app)/org/[slug]/impact/+page.svelte
+@@ -0,0 +1,20 @@
++<script lang="ts">
++  import * as Page from '@cio/ui/base/page';
++  import Impact from '$lib/features/scrybe/impact.svelte';
++</script>
++
++<svelte:head><title>Impact - Scrybe Academy</title></svelte:head>
++
++<Page.Root class="w-full">
++  <Page.Header>
++    <Page.HeaderContent>
++      <Page.Title>Impact</Page.Title>
++      <p class="ui:text-muted-foreground text-sm">Funder-ready numbers for Scrybe Academy.</p>
++    </Page.HeaderContent>
++  </Page.Header>
++  <Page.Body>
++    {#snippet child()}
++      <Impact />
++    {/snippet}
++  </Page.Body>
++</Page.Root>
+diff --git a/packages/utils/src/lms/lms-destinations.ts b/packages/utils/src/lms/lms-destinations.ts
+index 9cff32c..b41a4d2 100644
+--- a/packages/utils/src/lms/lms-destinations.ts
++++ b/packages/utils/src/lms/lms-destinations.ts
+@@ -8,6 +8,8 @@ export const LMS_DESTINATION_KEYS = [
+   'cohorts',
+   'exercises',
+   'community',
++  'directory',
++  'credit',
+   'settings'
+ ] as const;
+ 
+@@ -75,6 +77,20 @@ export const LMS_DESTINATIONS: readonly LmsDestination[] = [
+     isConditional: true,
+     unavailableReason: ({ customization }) => (customization?.dashboard?.community === true ? null : 'customization')
+   },
++  {
++    key: 'directory',
++    path: '/lms/directory',
++    titleKey: 'lms_navigation.directory',
++    isConditional: false,
++    unavailableReason: () => null
++  },
++  {
++    key: 'credit',
++    path: '/lms/credit',
++    titleKey: 'lms_navigation.credit',
++    isConditional: false,
++    unavailableReason: () => null
++  },
+   {
+     key: 'settings',
+     path: '/lms/settings',
+-- 
+2.43.0
+

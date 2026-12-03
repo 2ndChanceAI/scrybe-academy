@@ -1,0 +1,2447 @@
+From 8d7d041c3f0cd803f7e1c69ddc714bcf140a7006 Mon Sep 17 00:00:00 2001
+From: Scrybe Solutions <dev@scrybesolutions.com>
+Date: Sun, 8 Nov 2026 19:05:29 -0800
+Subject: [PATCH] Scrybe: Dispute Helper without uploads (self-check + letters
+ only)
+
+- Remove document upload, in-browser scanner, server re-check and saved documents
+- Remove OCR/PDF packages (tesseract.js, pdfjs-dist, pdf-lib, sharp, @napi-rs/canvas)
+- Add 'What to include' checklist per match and in the letter, with how to black out
+  account numbers by hand before copying
+- Add 'Follow up by' dates (30 days plus mail) to past letters
+- No documents or personal information ever reach the server
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KvbYiLx83QyswKKtxCWAHs
+---
+ .gitignore                                    |   3 -
+ apps/api/package.json                         |   6 -
+ apps/api/src/routes/scrybe/disputes.ts        | 116 +++++
+ apps/api/src/routes/scrybe/documents.ts       | 238 ----------
+ apps/api/src/routes/scrybe/index.ts           |   6 +-
+ apps/api/src/routes/scrybe/redact.ts          | 106 -----
+ apps/dashboard/package.json                   |   9 +-
+ apps/dashboard/scripts/scrybe-ocr-assets.mjs  |  26 --
+ .../lib/features/scrybe/dispute-finder.svelte |  15 +
+ .../lib/features/scrybe/dispute-helper.svelte | 433 ++----------------
+ .../src/lib/features/scrybe/letters.ts        |  49 +-
+ apps/dashboard/src/lib/features/scrybe/ocr.ts | 150 ------
+ .../src/lib/features/scrybe/situations.ts     |  48 +-
+ .../routes/(app)/lms/disputes/+page.svelte    |   3 +-
+ pnpm-lock.yaml                                | 321 ++-----------
+ 15 files changed, 271 insertions(+), 1258 deletions(-)
+ create mode 100644 apps/api/src/routes/scrybe/disputes.ts
+ delete mode 100644 apps/api/src/routes/scrybe/documents.ts
+ delete mode 100644 apps/api/src/routes/scrybe/redact.ts
+ delete mode 100644 apps/dashboard/scripts/scrybe-ocr-assets.mjs
+ delete mode 100644 apps/dashboard/src/lib/features/scrybe/ocr.ts
+
+diff --git a/.gitignore b/.gitignore
+index 7426840..4de3da1 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -80,6 +80,3 @@ output.css
+ /reports
+ 
+ .dev.vars
+-
+-# Scrybe OCR assets (copied by apps/dashboard/scripts/scrybe-ocr-assets.mjs)
+-apps/dashboard/static/scrybe/ocr/
+diff --git a/apps/api/package.json b/apps/api/package.json
+index aec2fea..b1741d0 100644
+--- a/apps/api/package.json
++++ b/apps/api/package.json
+@@ -56,10 +56,8 @@
+     "@hono/standard-validator": "^0.1.5",
+     "@hono/zod-validator": "^0.7.6",
+     "@modelcontextprotocol/sdk": "^1.27.1",
+-    "@napi-rs/canvas": "0.1.65",
+     "@scalar/hono-api-reference": "^0.9.18",
+     "@sentry/node": "^10.53.1",
+-    "@tesseract.js-data/eng": "1.0.0",
+     "ai": "^6.0.158",
+     "axios": "^1.4.0",
+     "css-tree": "^3.2.1",
+@@ -72,10 +70,6 @@
+     "katex": "^0.16.10",
+     "marked": "^7.0.3",
+     "nanoid": "^5.1.5",
+-    "pdf-lib": "1.17.1",
+-    "pdfjs-dist": "4.10.38",
+-    "sharp": "0.34.5",
+-    "tesseract.js": "5.1.1",
+     "tldts": "^6.1.86",
+     "turndown": "^7.2.4",
+     "zod": "^4.1.8",
+diff --git a/apps/api/src/routes/scrybe/disputes.ts b/apps/api/src/routes/scrybe/disputes.ts
+new file mode 100644
+index 0000000..fc389b6
+--- /dev/null
++++ b/apps/api/src/routes/scrybe/disputes.ts
+@@ -0,0 +1,116 @@
++/**
++ * Scrybe Dispute Helper records.
++ *
++ * No documents are uploaded and no personal information is stored. A dispute record keeps only:
++ * letter type, bureau or company name, company on the report, last 4 digits, reason and a short detail.
++ * Every text field is refused if it contains an SSN, a full card or account number, an email,
++ * a phone number or a birthdate. Names, addresses and full account numbers stay in the browser.
++ *
++ *  GET  /scrybe/disputes   Your dispute letters
++ *  POST /scrybe/disputes   Record a letter (optionally logs "Disputed an error" on the Credit Journey)
++ */
++import { z } from 'zod';
++import { sql } from 'drizzle-orm';
++import { zValidator } from '@hono/zod-validator';
++import { db } from '@cio/db/drizzle';
++import { piiInText } from '@cio/utils/scrybe';
++import { Hono } from '@api/utils/hono';
++import { authMiddleware } from '@api/middlewares/auth';
++import { orgMemberMiddleware } from '@api/middlewares/org-member';
++
++const rows = <T>(r: unknown) => ((r as { rows?: T[] }).rows ?? (r as T[])) as T[];
++
++let ready: Promise<void> | null = null;
++function ensureTables() {
++  ready ??= (async () => {
++    await db.execute(sql`
++      create table if not exists scrybe_dispute (
++        id uuid primary key default gen_random_uuid(),
++        organization_id uuid not null,
++        profile_id uuid not null,
++        kind text not null,
++        recipient text not null,
++        items jsonb not null,
++        created_at timestamptz not null default now()
++      )`);
++  })();
++  return ready;
++}
++
++// Free-text guard: company names and short details only, never identifying numbers.
++const clean = (max: number) =>
++  z
++    .string()
++    .max(max)
++    .superRefine((v, ctx) => {
++      const found = piiInText(v);
++      if (found.length)
++        ctx.addIssue({
++          code: z.ZodIssueCode.custom,
++          message: `Remove ${found.join(', ')}. Only the last 4 digits of an account are needed.`
++        });
++    });
++
++export const DISPUTE_KINDS = ['bureau', 'identity-theft', 'company', 'collector'] as const;
++const ZDispute = z.object({
++  kind: z.enum(DISPUTE_KINDS),
++  recipient: clean(160).pipe(z.string().min(2)),
++  items: z
++    .array(
++      z.object({
++        creditor: clean(120).pipe(z.string().min(1)),
++        last4: z
++          .string()
++          .regex(/^\d{0,4}$/, 'Use only the last 4 digits')
++          .default(''),
++        reason: z.string().min(1).max(120),
++        detail: clean(500).default('')
++      })
++    )
++    .min(1)
++    .max(12),
++  logMilestone: z.boolean().default(true)
++});
++
++const who = (c: { get: (k: never) => unknown; req: { header: (k: string) => string | undefined } }) => ({
++  orgId: c.req.header('cio-org-id')!,
++  userId: (c.get('user' as never) as { id: string }).id
++});
++
++export const disputesRouter = new Hono()
++  .get('/disputes', authMiddleware, orgMemberMiddleware, async (c) => {
++    await ensureTables();
++    const { orgId, userId } = who(c);
++    const list = rows(
++      await db.execute(sql`
++        select id, kind, recipient, items, created_at as "createdAt" from scrybe_dispute
++        where organization_id = ${orgId} and profile_id = ${userId} order by created_at desc`)
++    );
++    return c.json({ success: true, data: list });
++  })
++  .post(
++    '/disputes',
++    authMiddleware,
++    orgMemberMiddleware,
++    zValidator('json', ZDispute, (r, c) => {
++      if (!r.success) return c.json({ success: false, error: r.error.issues[0]?.message ?? 'Check the form' }, 400);
++    }),
++    async (c) => {
++      await ensureTables();
++      const { orgId, userId } = who(c);
++      const b = c.req.valid('json');
++      const [d] = rows<{ id: string }>(
++        await db.execute(sql`
++          insert into scrybe_dispute (organization_id, profile_id, kind, recipient, items)
++          values (${orgId}, ${userId}, ${b.kind}, ${b.recipient}, ${JSON.stringify(b.items)}::jsonb)
++          returning id`)
++      );
++      if (b.logMilestone) {
++        const note = `${b.items.length} item(s) to ${b.recipient}`;
++        await db.execute(sql`
++          insert into scrybe_credit_milestone (organization_id, profile_id, kind, note)
++          values (${orgId}, ${userId}, 'Disputed an error', ${note})`);
++      }
++      return c.json({ success: true, data: { id: d.id } });
++    }
++  );
+diff --git a/apps/api/src/routes/scrybe/documents.ts b/apps/api/src/routes/scrybe/documents.ts
+deleted file mode 100644
+index 2da130d..0000000
+--- a/apps/api/src/routes/scrybe/documents.ts
++++ /dev/null
+@@ -1,238 +0,0 @@
+-/**
+- * Scrybe Secure Documents + Dispute Helper.
+- *
+- * Privacy design (no PII stored):
+- *  - Documents are covered in the person's browser. The original file never reaches this server.
+- *  - Saving a covered copy is optional. Before saving, the server scans the covered pages again and
+- *    refuses if anything still looks private (unless the person reviews it and confirms).
+- *  - Saved copies delete themselves after 60 days.
+- *  - Dispute records keep only: letter type, bureau or company name, company on the report, last 4 digits,
+- *    reason, short detail. Fields are refused if they contain an SSN, full card or account number, email,
+- *    phone number or birthdate. Names, addresses, birthdates and SSNs are never sent here.
+- *
+- *  POST   /scrybe/documents           Save a covered copy (multipart: name, pages[] PNG, confirm)
+- *  GET    /scrybe/documents           Your saved covered copies
+- *  GET    /scrybe/documents/:id/file  Download one
+- *  DELETE /scrybe/documents/:id       Delete one now
+- *  GET    /scrybe/disputes            Your dispute letters (no personal details)
+- *  POST   /scrybe/disputes            Record a letter (optionally logs "Disputed an error")
+- */
+-import { z } from 'zod';
+-import { sql } from 'drizzle-orm';
+-import { zValidator } from '@hono/zod-validator';
+-import { db } from '@cio/db/drizzle';
+-import { piiInText } from '@cio/utils/scrybe';
+-import { Hono } from '@api/utils/hono';
+-import { authMiddleware } from '@api/middlewares/auth';
+-import { orgMemberMiddleware } from '@api/middlewares/org-member';
+-import { scanImage, pagesToPdf } from './redact';
+-
+-const rows = <T>(r: unknown) => ((r as { rows?: T[] }).rows ?? (r as T[])) as T[];
+-const KEEP_DAYS = 60;
+-
+-let ready: Promise<void> | null = null;
+-function ensureTables() {
+-  ready ??= (async () => {
+-    await db.execute(sql`
+-      create table if not exists scrybe_document (
+-        id uuid primary key default gen_random_uuid(),
+-        organization_id uuid not null,
+-        profile_id uuid not null,
+-        name text not null,
+-        mime text not null,
+-        pages int not null,
+-        covered int not null,
+-        data bytea not null,
+-        created_at timestamptz not null default now()
+-      )`);
+-    await db.execute(
+-      sql`alter table scrybe_document add column if not exists expires_at timestamptz not null default now() + interval '60 days'`
+-    );
+-    await db.execute(sql`
+-      create table if not exists scrybe_dispute (
+-        id uuid primary key default gen_random_uuid(),
+-        organization_id uuid not null,
+-        profile_id uuid not null,
+-        kind text not null,
+-        recipient text not null,
+-        items jsonb not null,
+-        document_ids uuid[] not null default '{}',
+-        created_at timestamptz not null default now()
+-      )`);
+-  })();
+-  return ready;
+-}
+-
+-// Auto-delete expired covered copies every hour.
+-async function purgeExpired() {
+-  await ensureTables();
+-  await db.execute(sql`delete from scrybe_document where expires_at < now()`);
+-}
+-setInterval(() => purgeExpired().catch((e) => console.error('[scrybe-documents]', e)), 60 * 60_000).unref();
+-
+-const MAX_BYTES = 8 * 1024 * 1024;
+-
+-// Free-text guard: names of companies and short details only, never identifying numbers.
+-const clean = (max: number) =>
+-  z
+-    .string()
+-    .max(max)
+-    .superRefine((v, ctx) => {
+-      const found = piiInText(v);
+-      if (found.length)
+-        ctx.addIssue({
+-          code: z.ZodIssueCode.custom,
+-          message: `Remove ${found.join(', ')}. Only the last 4 digits of an account are needed.`
+-        });
+-    });
+-
+-export const DISPUTE_KINDS = ['bureau', 'identity-theft', 'company', 'collector'] as const;
+-const ZDispute = z.object({
+-  kind: z.enum(DISPUTE_KINDS),
+-  recipient: clean(160).pipe(z.string().min(2)),
+-  items: z
+-    .array(
+-      z.object({
+-        creditor: clean(120).pipe(z.string().min(1)),
+-        last4: z
+-          .string()
+-          .regex(/^\d{0,4}$/, 'Use only the last 4 digits')
+-          .default(''),
+-        reason: z.string().min(1).max(120),
+-        detail: clean(500).default('')
+-      })
+-    )
+-    .min(1)
+-    .max(12),
+-  documentIds: z.array(z.string().uuid()).max(10).default([]),
+-  logMilestone: z.boolean().default(true)
+-});
+-
+-const who = (c: { get: (k: never) => unknown; req: { header: (k: string) => string | undefined } }) => ({
+-  orgId: c.req.header('cio-org-id')!,
+-  userId: (c.get('user' as never) as { id: string }).id
+-});
+-
+-export const documentsRouter = new Hono()
+-  .post('/documents', authMiddleware, orgMemberMiddleware, async (c) => {
+-    await ensureTables();
+-    const { orgId, userId } = who(c);
+-    const body = await c.req.parseBody({ all: true });
+-    const name = String(body.name ?? '')
+-      .trim()
+-      .slice(0, 120);
+-    const confirm = body.confirm === 'true';
+-    const files = ([] as unknown[])
+-      .concat(body['pages'] ?? body['pages[]'] ?? [])
+-      .filter((f) => f instanceof File) as File[];
+-    if (!name || piiInText(name).length)
+-      return c.json({ success: false, error: 'Give the document a plain name' }, 400);
+-    if (!files.length || files.length > 10) return c.json({ success: false, error: 'Send 1 to 10 covered pages' }, 400);
+-    if (files.some((f) => f.type !== 'image/png' || f.size > MAX_BYTES))
+-      return c.json({ success: false, error: 'Pages must be covered PNG images under 8 MB' }, 400);
+-
+-    // Second check: scan the covered pages again before anything is stored.
+-    const pages: Buffer[] = [];
+-    const leftovers: { page: number; type: string; x0: number; y0: number; x1: number; y1: number }[] = [];
+-    for (let i = 0; i < files.length; i++) {
+-      const s = await scanImage(Buffer.from(await files[i].arrayBuffer()));
+-      pages.push(s.png);
+-      for (const b of s.boxes) leftovers.push({ page: i, ...b });
+-    }
+-    if (leftovers.length && !confirm) {
+-      return c.json(
+-        {
+-          success: false,
+-          error: `Not saved. ${leftovers.length} spot(s) still look private. Cover them, or confirm they are safe.`,
+-          data: { leftovers }
+-        },
+-        422
+-      );
+-    }
+-
+-    const multi = pages.length > 1;
+-    const data = multi ? await pagesToPdf(pages) : pages[0];
+-    const mime = multi ? 'application/pdf' : 'image/png';
+-    const covered = Number(body.covered ?? 0) || 0;
+-    const [doc] = rows<{ id: string; expiresAt: string }>(
+-      await db.execute(sql`
+-        insert into scrybe_document (organization_id, profile_id, name, mime, pages, covered, data, expires_at)
+-        values (${orgId}, ${userId}, ${name}, ${mime}, ${pages.length}, ${covered}, ${data},
+-                now() + make_interval(days => ${KEEP_DAYS}))
+-        returning id, expires_at as "expiresAt"`)
+-    );
+-    return c.json({ success: true, data: { id: doc.id, expiresAt: doc.expiresAt } });
+-  })
+-  .get('/documents', authMiddleware, orgMemberMiddleware, async (c) => {
+-    await purgeExpired();
+-    const { orgId, userId } = who(c);
+-    const list = rows(
+-      await db.execute(sql`
+-        select id, name, mime, pages, covered, created_at as "createdAt", expires_at as "expiresAt"
+-        from scrybe_document where organization_id = ${orgId} and profile_id = ${userId} order by created_at desc`)
+-    );
+-    return c.json({ success: true, data: list });
+-  })
+-  .get('/documents/:id/file', authMiddleware, orgMemberMiddleware, async (c) => {
+-    await purgeExpired();
+-    const { orgId, userId } = who(c);
+-    const [d] = rows<{ name: string; mime: string; data: Buffer }>(
+-      await db.execute(sql`
+-        select name, mime, data from scrybe_document
+-        where id = ${c.req.param('id')} and organization_id = ${orgId} and profile_id = ${userId}`)
+-    );
+-    if (!d) return c.json({ success: false, error: 'Not found' }, 404);
+-    const ext = d.mime === 'application/pdf' ? 'pdf' : 'png';
+-    const safe = d.name.replace(/[^\w .-]/g, '').slice(0, 80) || 'document';
+-    return new Response(new Uint8Array(d.data), {
+-      headers: {
+-        'content-type': d.mime,
+-        'content-disposition': `inline; filename="${safe} (covered).${ext}"`,
+-        'cache-control': 'private, no-store'
+-      }
+-    });
+-  })
+-  .delete('/documents/:id', authMiddleware, orgMemberMiddleware, async (c) => {
+-    await ensureTables();
+-    const { orgId, userId } = who(c);
+-    await db.execute(sql`
+-      delete from scrybe_document where id = ${c.req.param('id')} and organization_id = ${orgId} and profile_id = ${userId}`);
+-    return c.json({ success: true, data: null });
+-  })
+-  .get('/disputes', authMiddleware, orgMemberMiddleware, async (c) => {
+-    await ensureTables();
+-    const { orgId, userId } = who(c);
+-    const list = rows(
+-      await db.execute(sql`
+-        select id, kind, recipient, items, document_ids as "documentIds", created_at as "createdAt" from scrybe_dispute
+-        where organization_id = ${orgId} and profile_id = ${userId} order by created_at desc`)
+-    );
+-    return c.json({ success: true, data: list });
+-  })
+-  .post(
+-    '/disputes',
+-    authMiddleware,
+-    orgMemberMiddleware,
+-    zValidator('json', ZDispute, (r, c) => {
+-      if (!r.success) return c.json({ success: false, error: r.error.issues[0]?.message ?? 'Check the form' }, 400);
+-    }),
+-    async (c) => {
+-      await ensureTables();
+-      const { orgId, userId } = who(c);
+-      const b = c.req.valid('json');
+-      const ids = `{${b.documentIds.join(',')}}`;
+-      const [d] = rows<{ id: string }>(
+-        await db.execute(sql`
+-        insert into scrybe_dispute (organization_id, profile_id, kind, recipient, items, document_ids)
+-        values (${orgId}, ${userId}, ${b.kind}, ${b.recipient}, ${JSON.stringify(b.items)}::jsonb, ${ids}::uuid[])
+-        returning id`)
+-      );
+-      if (b.logMilestone) {
+-        const note = `${b.items.length} item(s) to ${b.recipient}`;
+-        await db.execute(sql`
+-        insert into scrybe_credit_milestone (organization_id, profile_id, kind, note)
+-        values (${orgId}, ${userId}, 'Disputed an error', ${note})`);
+-      }
+-      return c.json({ success: true, data: { id: d.id } });
+-    }
+-  );
+diff --git a/apps/api/src/routes/scrybe/index.ts b/apps/api/src/routes/scrybe/index.ts
+index 1dfcd38..faef69f 100644
+--- a/apps/api/src/routes/scrybe/index.ts
++++ b/apps/api/src/routes/scrybe/index.ts
+@@ -8,7 +8,7 @@
+  *  GET  /scrybe/impact          Admin: funder-ready numbers for the whole academy
+  *  POST /scrybe/wix/:siteName/enroll?key=...  Wix "Send HTTP request" -> course invite email
+  *  /scrybe/wix-sync               Admin: outgoing events to a Wix automation (see wix-sync.ts)
+- *  /scrybe/documents, /scrybe/disputes  Secure Documents + Dispute Helper (see documents.ts)
++ *  /scrybe/disputes                Dispute Helper letter records, no PII (see disputes.ts)
+  *
+  * Data model for credit tracking follows the goal -> progress note -> report
+  * pattern from KoNote (MIT, github.com/LogicalOutcomes/konote).
+@@ -23,7 +23,7 @@ import { orgMemberMiddleware } from '@api/middlewares/org-member';
+ import { orgAdminMiddleware } from '@api/middlewares/org-admin';
+ import { createStudentInvite } from '@api/services/course/invite';
+ import { startWixSync, wixSyncRouter } from './wix-sync';
+-import { documentsRouter } from './documents';
++import { disputesRouter } from './disputes';
+ 
+ startWixSync();
+ 
+@@ -93,7 +93,7 @@ const ZWixEnroll = z.object({
+ 
+ export const scrybeRouter = new Hono()
+   .route('/wix-sync', wixSyncRouter)
+-  .route('/', documentsRouter)
++  .route('/', disputesRouter)
+   .get('/directory', authMiddleware, orgMemberMiddleware, async (c) => {
+     await ensureTables();
+     const orgId = c.req.header('cio-org-id')!;
+diff --git a/apps/api/src/routes/scrybe/redact.ts b/apps/api/src/routes/scrybe/redact.ts
+deleted file mode 100644
+index 896e45e..0000000
+--- a/apps/api/src/routes/scrybe/redact.ts
++++ /dev/null
+@@ -1,106 +0,0 @@
+-/**
+- * Scrybe server-side check. Originals are covered in the person's browser (see dashboard
+- * features/scrybe/ocr.ts) and never uploaded. This module re-scans the already covered pages
+- * before saving, so a missed number is caught before anything is stored.
+- * OCR runs on this server with local language files; no outside service is called.
+- */
+-import { createRequire } from 'node:module';
+-import path from 'node:path';
+-import sharp from 'sharp';
+-import { createWorker, type Worker } from 'tesseract.js';
+-import { PDFDocument } from 'pdf-lib';
+-import { findInLine } from '@cio/utils/scrybe';
+-
+-const require = createRequire(import.meta.url);
+-
+-type Word = { text: string; bbox: { x0: number; y0: number; x1: number; y1: number } };
+-type Line = { words: Word[] };
+-
+-let workerP: Promise<Worker> | null = null;
+-function getWorker() {
+-  workerP ??= (async () => {
+-    const langPath = path.join(path.dirname(require.resolve('@tesseract.js-data/eng/package.json')), '4.0.0_best_int');
+-    return createWorker('eng', 1, { langPath, gzip: true, cacheMethod: 'none' });
+-  })();
+-  return workerP;
+-}
+-
+-export type Box = { x0: number; y0: number; x1: number; y1: number; type: string };
+-
+-/** Scan one image: returns a normalized PNG plus suggested boxes (nothing is covered yet). */
+-export async function scanImage(input: Buffer) {
+-  const { data: png, info } = await sharp(input, { failOn: 'none' })
+-    .rotate()
+-    .resize({ width: 2000, height: 2600, fit: 'inside', withoutEnlargement: true })
+-    .flatten({ background: '#ffffff' })
+-    .png()
+-    .toBuffer({ resolveWithObject: true });
+-  const worker = await getWorker();
+-  const { data } = await worker.recognize(png, {}, { blocks: true });
+-  const boxes: Box[] = [];
+-  const lines: Line[] = (data.blocks ?? []).flatMap((b) => b.paragraphs.flatMap((p) => p.lines as unknown as Line[]));
+-  for (const line of lines) {
+-    let text = '';
+-    const starts: number[] = [];
+-    for (const w of line.words) {
+-      starts.push(text.length ? text.length + 1 : 0);
+-      text += (text.length ? ' ' : '') + w.text;
+-    }
+-    for (const f of findInLine(text)) {
+-      {
+-        const hit = line.words.filter((w, i) => starts[i] < f.end && starts[i] + w.text.length > f.start);
+-        if (!hit.length) continue;
+-        boxes.push({
+-          type: f.type,
+-          x0: Math.min(...hit.map((w) => w.bbox.x0)) - 6,
+-          y0: Math.min(...hit.map((w) => w.bbox.y0)) - 6,
+-          x1: Math.max(...hit.map((w) => w.bbox.x1)) + 6,
+-          y1: Math.max(...hit.map((w) => w.bbox.y1)) + 6
+-        });
+-      }
+-    }
+-  }
+-  // These pages are already covered: skip spots that are already blacked out.
+-  const raw = await sharp(png).greyscale().raw().toBuffer({ resolveWithObject: true });
+-  const stillVisible = (b: Box) => {
+-    const x0 = Math.max(0, Math.round(b.x0 + 6));
+-    const y0 = Math.max(0, Math.round(b.y0 + 6));
+-    const x1 = Math.min(raw.info.width, Math.round(b.x1 - 6));
+-    const y1 = Math.min(raw.info.height, Math.round(b.y1 - 6));
+-    let dark = 0;
+-    let all = 0;
+-    for (let y = y0; y < y1; y++)
+-      for (let x = x0; x < x1; x++) {
+-        all++;
+-        if (raw.data[y * raw.info.width + x] < 60) dark++;
+-      }
+-    return !all || dark / all < 0.7;
+-  };
+-  const visible = boxes.filter(stillVisible);
+-  // Drop boxes fully inside another box
+-  const kept = visible.filter(
+-    (b, i) =>
+-      !visible.some(
+-        (o, j) =>
+-          j !== i &&
+-          o.x0 <= b.x0 &&
+-          o.y0 <= b.y0 &&
+-          o.x1 >= b.x1 &&
+-          o.y1 >= b.y1 &&
+-          (j < i || o.x1 - o.x0 > b.x1 - b.x0)
+-      )
+-  );
+-  return { png, width: info.width, height: info.height, boxes: kept };
+-}
+-
+-/** Build an image-only PDF from redacted page PNGs (no hidden text layer). */
+-export async function pagesToPdf(pages: Buffer[]) {
+-  const pdf = await PDFDocument.create();
+-  for (const png of pages) {
+-    const img = await pdf.embedPng(png);
+-    const w = img.width / 2.5;
+-    const h = img.height / 2.5;
+-    pdf.addPage([w, h]).drawImage(img, { x: 0, y: 0, width: w, height: h });
+-  }
+-  return Buffer.from(await pdf.save());
+-}
+diff --git a/apps/dashboard/package.json b/apps/dashboard/package.json
+index 5b15a3a..06a0489 100644
+--- a/apps/dashboard/package.json
++++ b/apps/dashboard/package.json
+@@ -4,10 +4,10 @@
+   "version": "0.0.1",
+   "main": "main.js",
+   "scripts": {
+-    "dev": "node scripts/scrybe-ocr-assets.mjs && vite dev --port 5173",
++    "dev": "vite dev --port 5173",
+     "dev:https": "cross-env HTTPS=true pnpm run dev",
+     "prebuild": "pnpm --filter @cio/ui run build",
+-    "build": "node scripts/scrybe-ocr-assets.mjs && vite build",
++    "build": "vite build",
+     "preview": "vite preview",
+     "lint": "eslint ./src",
+     "lint:fix": "eslint ./src --fix",
+@@ -43,7 +43,6 @@
+     "@sveltekit-i18n/parser-icu": "^1.0.8",
+     "@tailwindcss/forms": "^0.5.4",
+     "@tailwindcss/postcss": "^4.1.17",
+-    "@tesseract.js-data/eng": "1.0.0",
+     "@types/pluralize": "0.0.30",
+     "ai": "^6.0.158",
+     "axios": "^1.8.4",
+@@ -73,8 +72,6 @@
+     "mediabunny": "^1.62.0",
+     "openai-edge": "^1.2.2",
+     "papaparse": "^5.4.1",
+-    "pdf-lib": "1.17.1",
+-    "pdfjs-dist": "4.10.38",
+     "pluralize": "^8.0.0",
+     "plyr": "^3.7.8",
+     "posthog-js": "^1.180.1",
+@@ -84,8 +81,6 @@
+     "svelte-awesome-color-picker": "^3.1.4",
+     "svelte-meta-tags": "^3.1.2",
+     "sveltekit-i18n": "^2.4.2",
+-    "tesseract.js": "5.1.1",
+-    "tesseract.js-core": "5.1.1",
+     "tldts": "^6.1.41",
+     "unsplash-js": "^7.0.18",
+     "utf-8-validate": "^6.0.5",
+diff --git a/apps/dashboard/scripts/scrybe-ocr-assets.mjs b/apps/dashboard/scripts/scrybe-ocr-assets.mjs
+deleted file mode 100644
+index cdd3701..0000000
+--- a/apps/dashboard/scripts/scrybe-ocr-assets.mjs
++++ /dev/null
+@@ -1,26 +0,0 @@
+-// Copies the OCR engine, English language data and PDF worker into static/scrybe/ocr,
+-// so the Dispute Helper reads documents in the browser without contacting any outside service.
+-import { createRequire } from 'node:module';
+-import { copyFileSync, mkdirSync } from 'node:fs';
+-import path from 'node:path';
+-
+-const require = createRequire(import.meta.url);
+-const out = path.resolve('static/scrybe/ocr');
+-mkdirSync(out, { recursive: true });
+-const dir = (pkg) => path.dirname(require.resolve(`${pkg}/package.json`));
+-const core = dir('tesseract.js-core');
+-const files = [
+-  [path.join(dir('tesseract.js'), 'dist/worker.min.js')],
+-  ...[
+-    'tesseract-core-lstm.js',
+-    'tesseract-core-lstm.wasm',
+-    'tesseract-core-lstm.wasm.js',
+-    'tesseract-core-simd-lstm.js',
+-    'tesseract-core-simd-lstm.wasm',
+-    'tesseract-core-simd-lstm.wasm.js'
+-  ].map((f) => [path.join(core, f)]),
+-  [path.join(dir('@tesseract.js-data/eng'), '4.0.0_best_int/eng.traineddata.gz')],
+-  [path.join(dir('pdfjs-dist'), 'legacy/build/pdf.worker.min.mjs')]
+-];
+-for (const [src] of files) copyFileSync(src, path.join(out, path.basename(src)));
+-console.log(`[scrybe] OCR assets copied to ${out}`);
+diff --git a/apps/dashboard/src/lib/features/scrybe/dispute-finder.svelte b/apps/dashboard/src/lib/features/scrybe/dispute-finder.svelte
+index 5515d04..dd304bf 100644
+--- a/apps/dashboard/src/lib/features/scrybe/dispute-finder.svelte
++++ b/apps/dashboard/src/lib/features/scrybe/dispute-finder.svelte
+@@ -2,6 +2,7 @@
+   import * as Card from '@cio/ui/base/card';
+   import { Button } from '@cio/ui/base/button';
+   import { QUESTIONS, MATCHES, START, type Match } from './situations';
++  import { ENCLOSURES, DEFAULT_INCLUDE } from './letters';
+ 
+   let { onUse }: { onUse: (m: Match) => void } = $props();
+ 
+@@ -99,6 +100,20 @@
+           </ol>
+         </div>
+ 
++        {#if match.letter}
++          {@const inc = match.include ?? DEFAULT_INCLUDE[match.letter.kind]}
++          <div>
++            <div class="font-medium">What to include</div>
++            <ul class="text-muted-foreground list-disc pl-5">
++              {#each inc as k (k)}<li>{ENCLOSURES[k].replace(/^My\b/, 'Your').replace(/\bmy\b/g, 'your')}</li>{/each}
++            </ul>
++            <p class="text-muted-foreground mt-1 text-xs">
++              Before you copy anything, black out all but the last 4 digits of account numbers with a marker. Leave your
++              name and address showing on your ID and bill so they can find your file.
++            </p>
++          </div>
++        {/if}
++
+         <div class="flex flex-wrap gap-2 pt-1">
+           {#if match.letter}
+             <button
+diff --git a/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte b/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
+index 84e98f8..1fb19f3 100644
+--- a/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
++++ b/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
+@@ -2,14 +2,13 @@
+   import * as Card from '@cio/ui/base/card';
+   import { Button } from '@cio/ui/base/button';
+   import { Input } from '@cio/ui/base/input';
+-  import { get } from 'svelte/store';
+   import { currentOrg } from '$lib/utils/store/org';
+-  import { getRequestBaseUrl } from '$lib/utils/services/api';
+   import { piiInText } from '@cio/utils/scrybe';
+   import { scrybeApi } from './api';
+-  import { fileToPages, detect, cover, toBlob, coveredFile, type Box as RawBox } from './ocr';
+   import {
+     KINDS,
++    ENCLOSURES,
++    DEFAULT_INCLUDE,
+     BUREAUS,
+     REASONS,
+     buildLetters,
+@@ -19,270 +18,30 @@
+     type BuiltLetter,
+     type DisputeKind,
+     type DisputeItem,
++    type EnclosureKey,
+     type LetterItem
+   } from './letters';
+   import DisputeFinder from './dispute-finder.svelte';
+   import type { Match } from './situations';
+ 
+-  type Box = RawBox & { on: boolean };
+-  type View = { image: string; width: number; height: number; boxes: Box[] };
+-  type Saved = {
+-    id: string;
+-    name: string;
+-    mime: string;
+-    pages: number;
+-    covered: number;
+-    createdAt: string;
+-    expiresAt: string;
+-  };
+-  type Local = { key: string; name: string; file: File; url: string; covered: number };
+-
+   const field = 'w-full rounded-md border bg-transparent px-3 py-2 text-sm';
+   const primary = 'background:var(--primary);color:var(--primary-foreground)';
+ 
+-  // ---------- Step 1: cover private info (all on this device) ----------
+-  let canvases: HTMLCanvasElement[] = []; // the pages being reviewed; never uploaded
+-  let views: View[] = $state([]);
+-  let docName = $state('');
+-  let status = $state('');
+-  let busy = $state(false);
+-  let msg = $state('');
+-  let drawMode = $state(true);
+-  let trustLeftovers = $state(false);
+-  let needsRecheck = $state(false);
+-  let draft: { page: number; x: number; y: number; x2: number; y2: number } | null = $state(null);
+-
+-  let locals: Local[] = $state([]);
+-  let saved: Saved[] = $state([]);
+-
+-  function show(pages: HTMLCanvasElement[], boxes: RawBox[][]) {
+-    canvases = pages;
+-    views = pages.map((c, i) => ({
+-      image: c.toDataURL('image/png'),
+-      width: c.width,
+-      height: c.height,
+-      boxes: boxes[i].map((b) => ({ ...b, on: true }))
+-    }));
+-  }
+-
+-  async function upload(e: Event) {
+-    const input = e.target as HTMLInputElement;
+-    const f = input.files?.[0];
+-    input.value = '';
+-    if (!f) return;
+-    busy = true;
+-    msg = '';
+-    views = [];
+-    trustLeftovers = false;
+-    needsRecheck = false;
+-    try {
+-      status = 'Opening your file on this device...';
+-      const pages = await fileToPages(f);
+-      const boxes: RawBox[][] = [];
+-      for (let i = 0; i < pages.length; i++) {
+-        status = `Looking for private info, page ${i + 1} of ${pages.length}...`;
+-        boxes.push(await detect(pages[i]));
+-      }
+-      docName = f.name.replace(/\.[^.]+$/, '');
+-      show(pages, boxes);
+-    } catch (err) {
+-      msg = `Could not read that file. ${(err as Error).message}`;
+-    } finally {
+-      busy = false;
+-      status = '';
+-    }
+-  }
+-
+-  function point(ev: PointerEvent, svg: SVGSVGElement, v: View) {
+-    const r = svg.getBoundingClientRect();
+-    return { x: ((ev.clientX - r.left) / r.width) * v.width, y: ((ev.clientY - r.top) / r.height) * v.height };
+-  }
+-  function down(ev: PointerEvent, i: number) {
+-    if (!drawMode || (ev.target as Element).tagName === 'rect') return;
+-    const svg = ev.currentTarget as SVGSVGElement;
+-    svg.setPointerCapture(ev.pointerId);
+-    const { x, y } = point(ev, svg, views[i]);
+-    draft = { page: i, x, y, x2: x, y2: y };
+-  }
+-  function move(ev: PointerEvent, i: number) {
+-    if (!draft || draft.page !== i) return;
+-    const { x, y } = point(ev, ev.currentTarget as SVGSVGElement, views[i]);
+-    draft.x2 = x;
+-    draft.y2 = y;
+-  }
+-  function up() {
+-    if (!draft) return;
+-    const d = draft;
+-    draft = null;
+-    const b = { x0: Math.min(d.x, d.x2), y0: Math.min(d.y, d.y2), x1: Math.max(d.x, d.x2), y1: Math.max(d.y, d.y2) };
+-    if (b.x1 - b.x0 < 8 || b.y1 - b.y0 < 8) return;
+-    views[d.page].boxes.push({ ...b, type: 'Added by you', on: true });
+-  }
+-
+-  const onCount = $derived(views.reduce((n, p) => n + p.boxes.filter((b) => b.on).length, 0));
+-  const found = $derived(views.reduce((n, p) => n + p.boxes.filter((b) => b.type !== 'Added by you').length, 0));
+-
+-  function reset() {
+-    canvases = [];
+-    views = [];
+-    trustLeftovers = false;
+-    needsRecheck = false;
+-  }
+-
+-  /** Burn in the boxes, then scan the covered copy again before it can be used. */
+-  async function blackOut() {
+-    busy = true;
+-    msg = '';
+-    try {
+-      const coveredPages = canvases.map((c, i) =>
+-        cover(
+-          c,
+-          views[i].boxes.filter((b) => b.on)
+-        )
+-      );
+-      const total = onCount;
+-      if (!trustLeftovers) {
+-        const left: RawBox[][] = [];
+-        for (let i = 0; i < coveredPages.length; i++) {
+-          status = `Double-checking the covered copy, page ${i + 1} of ${coveredPages.length}...`;
+-          const burned = views[i].boxes.filter((b) => b.on);
+-          const area = (b: RawBox) => Math.max(0, b.x1 - b.x0) * Math.max(0, b.y1 - b.y0);
+-          const overlap = (a: RawBox, b: RawBox) =>
+-            Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0)) *
+-            Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0));
+-          // Ignore hits that sit on a bar we just burned in; only flag what is still readable.
+-          left.push(
+-            (await detect(coveredPages[i], true)).filter((b) => !burned.some((o) => overlap(b, o) >= 0.4 * area(b)))
+-          );
+-        }
+-        const n = left.reduce((a, l) => a + l.length, 0);
+-        if (n) {
+-          // Keep working on the covered copy; the original is dropped here.
+-          show(
+-            coveredPages,
+-            left.map((l) => l.map((b) => ({ ...b, type: `Still visible: ${b.type}` })))
+-          );
+-          needsRecheck = true;
+-          msg = `${n} spot(s) still look private. Check the new highlights, then black out again.`;
+-          return;
+-        }
+-      }
+-      const file = await coveredFile(coveredPages, docName.trim() || 'Document');
+-      locals = [
+-        {
+-          key: crypto.randomUUID(),
+-          name: docName.trim() || 'Document',
+-          file,
+-          url: URL.createObjectURL(file),
+-          covered: total
+-        },
+-        ...locals
+-      ];
+-      chosen = [...chosen, `local:${locals[0].key}`];
+-      msg = 'Covered copy ready. The original was never uploaded and is now cleared from this page.';
+-      reset();
+-    } catch (err) {
+-      msg = (err as Error).message;
+-    } finally {
+-      busy = false;
+-      status = '';
+-    }
+-  }
+-
+-  function download(l: Local) {
+-    const a = document.createElement('a');
+-    a.href = l.url;
+-    a.download = l.file.name;
+-    a.click();
+-  }
+-
+-  /** Opt-in: store the covered copy in their account. The server scans it again first. */
+-  async function saveToAccount(l: Local, confirm = false) {
+-    busy = true;
+-    msg = '';
+-    try {
+-      const fd = new FormData();
+-      fd.append('name', l.name);
+-      fd.append('covered', String(l.covered));
+-      fd.append('confirm', String(confirm));
+-      if (l.file.type === 'image/png') fd.append('pages', l.file);
+-      else {
+-        // multi-page: send each covered page as a PNG
+-        const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+-        pdfjs.GlobalWorkerOptions.workerSrc = '/scrybe/ocr/pdf.worker.min.mjs';
+-        const doc = await pdfjs.getDocument({ data: new Uint8Array(await l.file.arrayBuffer()) }).promise;
+-        for (let n = 1; n <= doc.numPages; n++) {
+-          const page = await doc.getPage(n);
+-          const vp = page.getViewport({ scale: 2.5 });
+-          const c = document.createElement('canvas');
+-          c.width = Math.ceil(vp.width);
+-          c.height = Math.ceil(vp.height);
+-          await page.render({ canvasContext: c.getContext('2d')!, viewport: vp }).promise;
+-          fd.append('pages', new File([await toBlob(c)], `page-${n}.png`, { type: 'image/png' }));
+-        }
+-      }
+-      const res = await fetch(`${getRequestBaseUrl()}/scrybe/documents`, {
+-        method: 'POST',
+-        body: fd,
+-        credentials: 'include',
+-        headers: { 'cio-org-id': get(currentOrg)?.id ?? '' }
+-      });
+-      const body = await res.json();
+-      if (res.status === 422) {
+-        msg = body.error;
+-        if (window.confirm(`${body.error}\n\nPress OK only if you checked and those spots are safe to keep.`))
+-          return saveToAccount(l, true);
+-        return;
+-      }
+-      if (!res.ok || !body.success) throw new Error(body.error ?? 'Could not save');
+-      const id = body.data.id as string;
+-      chosen = chosen.map((k) => (k === `local:${l.key}` ? id : k));
+-      URL.revokeObjectURL(l.url);
+-      locals = locals.filter((x) => x.key !== l.key);
+-      await loadSaved();
+-      msg = `Saved to your account. It deletes itself on ${new Date(body.data.expiresAt).toLocaleDateString()}.`;
+-    } catch (err) {
+-      msg = (err as Error).message;
+-    } finally {
+-      busy = false;
+-    }
+-  }
+-
+-  async function loadSaved() {
+-    saved = await scrybeApi<Saved[]>('/documents');
+-  }
+-  async function viewSaved(d: Saved) {
+-    const res = await fetch(`${getRequestBaseUrl()}/scrybe/documents/${d.id}/file`, {
+-      credentials: 'include',
+-      headers: { 'cio-org-id': get(currentOrg)?.id ?? '' }
+-    });
+-    window.open(URL.createObjectURL(await res.blob()), '_blank');
+-  }
+-  async function deleteSaved(d: Saved) {
+-    if (!window.confirm(`Delete "${d.name}" from your account now?`)) return;
+-    await scrybeApi(`/documents/${d.id}`, { method: 'DELETE' });
+-    chosen = chosen.filter((c) => c !== d.id);
+-    await loadSaved();
+-  }
+-
+-  // ---------- Step 2: dispute letter ----------
++  // ---------- Dispute letter ----------
+   // Everything typed here stays on this page. Only company, last 4, reason and short detail are saved.
+   let kind: DisputeKind = $state('bureau');
+   let letterDate = $state(todayText());
+   let fullName = $state('');
+   let address = $state('');
+   let items: LetterItem[] = $state([emptyItem()]);
+-  let chosen: string[] = $state([]);
++  let include: EnclosureKey[] = $state([...DEFAULT_INCLUDE.bureau]);
+   let logIt = $state(true);
+   let letters: BuiltLetter[] = $state([]);
+   let creating = $state(false);
+   let letterMsg = $state('');
+ 
+   const byBureau = $derived(kind === 'bureau' || kind === 'identity-theft');
+-  const enclosures = $derived([
+-    ...locals.map((l) => ({ key: `local:${l.key}`, name: l.name, note: 'on this device' })),
+-    ...saved.map((s) => ({ key: s.id, name: s.name, note: 'saved' }))
+-  ]);
++
+   const toggleBureau = (it: LetterItem, b: string) =>
+     (it.bureaus = it.bureaus.includes(b) ? it.bureaus.filter((x) => x !== b) : [...it.bureaus, b]);
+ 
+@@ -310,7 +69,7 @@
+       fullName,
+       address,
+       items: list,
+-      enclosures: enclosures.filter((e) => chosen.includes(e.key)).map((e) => e.name)
++      enclosures: include.map((k) => ENCLOSURES[k])
+     });
+     creating = true;
+     try {
+@@ -324,7 +83,6 @@
+             .join(', ')
+             .slice(0, 160),
+           items: list.map((i) => ({ creditor: i.creditor, last4: last4Of(i), reason: i.reason, detail: i.detail })),
+-          documentIds: chosen.filter((c) => !c.startsWith('local:')),
+           logMilestone: logIt
+         })
+       });
+@@ -360,6 +118,7 @@
+     if (!m.letter) return;
+     kind = m.letter.kind;
+     items[0] = { ...items[0], reason: m.letter.reason };
++    include = [...(m.include ?? DEFAULT_INCLUDE[m.letter.kind])];
+     fromFinder = m.title;
+     letters = [];
+     step2?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+@@ -376,7 +135,6 @@
+     const id = $currentOrg?.id;
+     if (id && id !== loadedFor) {
+       loadedFor = id;
+-      loadSaved().catch((e) => (msg = e.message));
+       loadDisputes().catch(() => {});
+     }
+   });
+@@ -387,157 +145,14 @@
+ <div class="max-w-5xl space-y-6">
+   <DisputeFinder onUse={applyMatch} />
+ 
+-  <!-- Step 1 -->
+-  <Card.Root>
+-    <Card.Header>
+-      <Card.Title>Step 1. Cover your private info</Card.Title>
+-      <Card.Description>
+-        Choose a photo or PDF (a credit report page, a bill, a collection letter). It is read here on your device and is
+-        never uploaded. We highlight numbers and details that look private. Click a highlight to leave it visible, or
+-        drag on the page to cover something we missed.
+-      </Card.Description>
+-    </Card.Header>
+-    <Card.Content class="space-y-4">
+-      {#if !views.length}
+-        <label class="inline-flex cursor-pointer items-center gap-2 rounded-md border px-4 py-2 text-sm font-medium">
+-          <input type="file" accept="application/pdf,image/*" class="hidden" onchange={upload} disabled={busy} />
+-          {busy ? 'Working...' : 'Choose a photo or PDF'}
+-        </label>
+-      {/if}
+-      {#if status}<p class="text-muted-foreground text-sm">{status}</p>{/if}
+-
+-      {#if views.length}
+-        <div class="flex flex-wrap items-center gap-3 rounded-md border p-3 text-sm">
+-          <span><b>{found}</b> possible private spots found. <b>{onCount}</b> will be blacked out.</span>
+-          <label class="flex items-center gap-2"
+-            ><input type="checkbox" bind:checked={drawMode} /> Drag to add boxes</label
+-          >
+-          <span class="flex items-center gap-1">
+-            <span class="inline-block h-3 w-5" style="background:rgba(250,204,21,.45);border:2px solid #ca8a04"></span> will
+-            be covered
+-          </span>
+-          <span class="flex items-center gap-1">
+-            <span class="inline-block h-3 w-5" style="border:2px dashed #64748b"></span> left visible
+-          </span>
+-        </div>
+-
+-        {#each views as p, i (i)}
+-          <div class="relative overflow-hidden rounded-md border" style="max-width:820px">
+-            <img src={p.image} alt="Page {i + 1}" class="block w-full select-none" draggable="false" />
+-            <svg
+-              class="absolute inset-0 h-full w-full"
+-              viewBox="0 0 {p.width} {p.height}"
+-              preserveAspectRatio="none"
+-              style="cursor:{drawMode ? 'crosshair' : 'default'};touch-action:none"
+-              role="presentation"
+-              onpointerdown={(e) => down(e, i)}
+-              onpointermove={(e) => move(e, i)}
+-              onpointerup={up}
+-            >
+-              {#each p.boxes as b, j (j)}
+-                <rect
+-                  x={b.x0}
+-                  y={b.y0}
+-                  width={b.x1 - b.x0}
+-                  height={b.y1 - b.y0}
+-                  fill={b.on ? 'rgba(250,204,21,.45)' : 'transparent'}
+-                  stroke={b.on ? '#ca8a04' : '#64748b'}
+-                  stroke-width="3"
+-                  stroke-dasharray={b.on ? '' : '8 6'}
+-                  style="cursor:pointer"
+-                  role="button"
+-                  tabindex="0"
+-                  onclick={() => (b.on = !b.on)}
+-                  onkeydown={(e) => e.key === 'Enter' && (b.on = !b.on)}
+-                >
+-                  <title>{b.type}: click to {b.on ? 'leave visible' : 'cover'}</title>
+-                </rect>
+-              {/each}
+-              {#if draft && draft.page === i}
+-                <rect
+-                  x={Math.min(draft.x, draft.x2)}
+-                  y={Math.min(draft.y, draft.y2)}
+-                  width={Math.abs(draft.x2 - draft.x)}
+-                  height={Math.abs(draft.y2 - draft.y)}
+-                  fill="rgba(250,204,21,.3)"
+-                  stroke="#ca8a04"
+-                  stroke-width="3"
+-                />
+-              {/if}
+-            </svg>
+-          </div>
+-        {/each}
+-
+-        <div class="flex flex-wrap items-end gap-3">
+-          <div class="w-72">
+-            <span class="text-muted-foreground text-xs">Name this document (no personal details)</span>
+-            <Input bind:value={docName} />
+-          </div>
+-          <button class="rounded-md px-4 py-2 text-sm font-medium" style={primary} onclick={blackOut} disabled={busy}>
+-            {busy ? 'Checking...' : 'Black out'}
+-          </button>
+-          <Button variant="outline" onclick={reset}>Cancel</Button>
+-        </div>
+-        {#if needsRecheck}
+-          <label class="flex items-center gap-2 text-sm">
+-            <input type="checkbox" bind:checked={trustLeftovers} /> I checked the highlighted spots I left visible. They
+-            are not private.
+-          </label>
+-        {/if}
+-        <p class="text-muted-foreground text-xs">
+-          After you black out, we scan the covered copy again. Automatic detection can still miss things in blurry
+-          photos, so look over every page.
+-        </p>
+-      {/if}
+-      {#if msg}<p class="text-sm">{msg}</p>{/if}
+-
+-      {#if locals.length || saved.length}
+-        <div>
+-          <h4 class="mb-2 text-sm font-semibold">Your covered copies</h4>
+-          <table class="w-full text-sm">
+-            <tbody>
+-              {#each locals as l (l.key)}
+-                <tr class="border-t">
+-                  <td class="py-2">{l.name}</td>
+-                  <td class="text-muted-foreground">On this device only. Gone when you leave this page.</td>
+-                  <td class="text-right whitespace-nowrap">
+-                    <Button variant="ghost" size="sm" onclick={() => download(l)}>Download</Button>
+-                    <Button variant="ghost" size="sm" onclick={() => saveToAccount(l)} disabled={busy}
+-                      >Save to my account</Button
+-                    >
+-                  </td>
+-                </tr>
+-              {/each}
+-              {#each saved as d (d.id)}
+-                <tr class="border-t">
+-                  <td class="py-2">{d.name}</td>
+-                  <td class="text-muted-foreground">
+-                    Saved. Deletes itself on {new Date(d.expiresAt).toLocaleDateString()}.
+-                  </td>
+-                  <td class="text-right whitespace-nowrap">
+-                    <Button variant="ghost" size="sm" onclick={() => viewSaved(d)}>View</Button>
+-                    <Button variant="ghost" size="sm" onclick={() => deleteSaved(d)}>Delete now</Button>
+-                  </td>
+-                </tr>
+-              {/each}
+-            </tbody>
+-          </table>
+-          <p class="text-muted-foreground mt-2 text-xs">
+-            Saving is optional. Saved copies are checked again for private info and delete themselves after 60 days.
+-          </p>
+-        </div>
+-      {/if}
+-    </Card.Content>
+-  </Card.Root>
+-
+-  <!-- Step 2 -->
++  <!-- Letter -->
+   <div bind:this={step2}></div>
+   <Card.Root>
+     <Card.Header>
+-      <Card.Title>Step 2. Write your dispute letter</Card.Title>
++      <Card.Title>Fill in your letter</Card.Title>
+       <Card.Description>
+-        Pick the kind of letter, list what is wrong, and attach your covered copies. Your name and address only go on
+-        the printed letter. They are not sent to us or saved.
++        Pick the kind of letter and list each account. Your name, address and account numbers only go on the printed
++        letter. They are not sent to us or saved.
+       </Card.Description>
+     </Card.Header>
+     <Card.Content class="space-y-5">
+@@ -663,15 +278,17 @@
+       </div>
+ 
+       <div class="space-y-2">
+-        <span class="text-sm font-medium">Enclose covered copies</span>
+-        {#each enclosures as e (e.key)}
++        <span class="text-sm font-medium">What you will include</span>
++        {#each Object.entries(ENCLOSURES) as [k, label] (k)}
+           <label class="flex items-center gap-2 text-sm">
+-            <input type="checkbox" value={e.key} bind:group={chosen} />
+-            {e.name} <span class="text-muted-foreground text-xs">({e.note})</span>
++            <input type="checkbox" value={k} bind:group={include} />
++            {label}
+           </label>
+-        {:else}
+-          <p class="text-muted-foreground text-sm">None yet. Cover a document in Step 1 to enclose it.</p>
+         {/each}
++        <p class="text-muted-foreground text-xs">
++          Before you copy anything, black out all but the last 4 digits of account numbers with a marker. Leave your
++          name and address showing on your ID and bill so they can find your file. Never mail originals.
++        </p>
+       </div>
+ 
+       <label class="flex items-center gap-2 text-sm">
+@@ -747,20 +364,26 @@
+       <Card.Header><Card.Title>Letters you have made</Card.Title></Card.Header>
+       <Card.Content>
+         <table class="w-full text-sm">
++          <thead class="text-muted-foreground text-left text-xs">
++            <tr><th class="py-1">Letter</th><th>To</th><th>Accounts</th><th>Made</th><th>Follow up by</th></tr>
++          </thead>
+           <tbody>
+             {#each disputes as d (d.id)}
++              {@const due = new Date(new Date(d.createdAt).getTime() + 35 * 864e5)}
+               <tr class="border-t">
+                 <td class="py-2">{kindLabel(d.kind)}</td>
+                 <td>{d.recipient}</td>
+                 <td class="text-muted-foreground">{d.items.map((i) => i.creditor).join(', ')}</td>
+                 <td class="text-muted-foreground">{new Date(d.createdAt).toLocaleDateString()}</td>
++                <td style={due < new Date() ? 'color:#b91c1c;font-weight:600' : ''}>{due.toLocaleDateString()}</td>
+               </tr>
+             {/each}
+           </tbody>
+         </table>
+         <p class="text-muted-foreground mt-2 text-xs">
+-          We keep only the letter type, who it went to, the company, last 4 digits and reason. No names, addresses or ID
+-          numbers.
++          Follow-up dates allow 30 days for the investigation plus 5 days for mail. No answer by then? Use "I already
++          disputed and it was not fixed" above. We keep only the letter type, who it went to, the company, last 4 digits
++          and reason.
+         </p>
+       </Card.Content>
+     </Card.Root>
+diff --git a/apps/dashboard/src/lib/features/scrybe/letters.ts b/apps/dashboard/src/lib/features/scrybe/letters.ts
+index 578641d..e90bc3a 100644
+--- a/apps/dashboard/src/lib/features/scrybe/letters.ts
++++ b/apps/dashboard/src/lib/features/scrybe/letters.ts
+@@ -80,13 +80,35 @@ export const emptyItem = (): LetterItem => ({
+ /** The last 4 digits we keep, from the full number if they typed one. */
+ export const last4Of = (it: LetterItem) => (it.accountNumber.replace(/\D/g, '').slice(-4) || it.last4).slice(-4);
+ 
++/** Things to mail with the letter. Picked from a checklist on the page. */
++export const ENCLOSURES = {
++  report: 'A copy of my credit report with the disputed items circled',
++  proof: 'Proof of the correct information (statement, bank record or letter)',
++  payoff: 'My payoff or settlement letter, or payment receipt',
++  idreport: 'My Identity Theft Report (from IdentityTheft.gov or a police report)',
++  id: 'A copy of my ID (proof of identity)',
++  address: 'A copy of a recent bill (proof of address)',
++  court: 'A copy of the court record',
++  discharge: 'A copy of my bankruptcy discharge order',
++  collectorLetter: 'A copy of the letter you sent me',
++  priorResult: 'A copy of the earlier dispute result'
++} as const;
++export type EnclosureKey = keyof typeof ENCLOSURES;
++
++export const DEFAULT_INCLUDE: Record<DisputeKind, EnclosureKey[]> = {
++  bureau: ['report', 'id', 'address'],
++  'identity-theft': ['idreport', 'id', 'address', 'report'],
++  company: ['report', 'proof'],
++  collector: ['collectorLetter']
++};
++
+ export type LetterInput = {
+   kind: DisputeKind;
+   date: string;
+   fullName: string;
+   address: string;
+   items: LetterItem[];
+-  enclosures: string[]; // covered document names
++  enclosures: string[]; // labels from ENCLOSURES
+ };
+ 
+ export type BuiltLetter = { to: string; text: string };
+@@ -117,7 +139,7 @@ function itemLines(items: LetterItem[]) {
+     .join('\n\n');
+ }
+ 
+-function wording(kind: DisputeKind, items: LetterItem[], docs: string[]) {
++function wording(kind: DisputeKind, items: LetterItem[]) {
+   if (kind === 'bureau')
+     return {
+       subject: 'Re: Dispute of inaccurate information in my credit file',
+@@ -126,8 +148,7 @@ function wording(kind: DisputeKind, items: LetterItem[], docs: string[]) {
+         'Under section 611 of the Fair Credit Reporting Act (15 U.S.C. 1681i), I am asking you to investigate these items and to correct or delete them.',
+       ask:
+         'Please finish your investigation within 30 days, as the law requires. Send me the results in writing, and if anything changes, ' +
+-        'a free copy of my updated credit report.',
+-      encl: ['- A copy of my credit report with the disputed items circled', ...docs]
++        'a free copy of my updated credit report.'
+     };
+   if (kind === 'identity-theft')
+     return {
+@@ -138,13 +159,7 @@ function wording(kind: DisputeKind, items: LetterItem[], docs: string[]) {
+         'I am asking you to block this information from my credit file.',
+       ask:
+         'Please block these items within four business days of receiving this letter, notify the companies that furnished the information, ' +
+-        'and confirm in writing that the block is in place.',
+-      encl: [
+-        '- A copy of my Identity Theft Report (from IdentityTheft.gov or a police report)',
+-        '- Proof of my identity',
+-        '- A copy of my credit report with the items circled',
+-        ...docs
+-      ]
++        'and confirm in writing that the block is in place.'
+     };
+   if (kind === 'collector') {
+     const stop = items.some((i) => i.reason === 'Stop contacting me');
+@@ -158,8 +173,7 @@ function wording(kind: DisputeKind, items: LetterItem[], docs: string[]) {
+         'If you have reported this debt to a credit bureau, please tell them that I dispute it. ' +
+         (stop
+           ? 'Under section 805(c) of the Act (15 U.S.C. 1692c(c)), I am also asking you to stop contacting me about this debt.'
+-          : 'Please contact me only in writing at the address above.'),
+-      encl: docs.length ? docs : ['- Copies of documents that support my dispute']
++          : 'Please contact me only in writing at the address above.')
+     };
+   }
+   return {
+@@ -170,8 +184,7 @@ function wording(kind: DisputeKind, items: LetterItem[], docs: string[]) {
+       'I am asking you to investigate, correct the information, and notify every credit reporting company you sent it to.',
+     ask:
+       'Please send me the results of your investigation in writing. If you find the information is wrong, please confirm that you have ' +
+-      'told each credit reporting company to correct it.',
+-    encl: docs.length ? docs : ['- Copies of documents that support my dispute']
++      'told each credit reporting company to correct it.'
+   };
+ }
+ 
+@@ -201,10 +214,10 @@ export function buildLetters(d: LetterInput): BuiltLetter[] {
+         });
+     }
+   }
+-  const docs = d.enclosures.map((e) => `- ${e} (personal numbers covered)`);
++  const encl = d.enclosures.length ? d.enclosures.map((e) => `- ${e}`) : [`- ${BLANK}`];
+   const name = blank(d.fullName);
+   return groups.map((g) => {
+-    const w = wording(d.kind, g.items, docs);
++    const w = wording(d.kind, g.items);
+     const text = [
+       blank(d.date, todayText()),
+       '',
+@@ -224,7 +237,7 @@ export function buildLetters(d: LetterInput): BuiltLetter[] {
+       w.ask,
+       '',
+       'Enclosed:',
+-      ...w.encl,
++      ...encl,
+       '',
+       'For identification (write in by hand before mailing):',
+       `Date of birth: ${BLANK}    Social Security number: ${BLANK}`,
+diff --git a/apps/dashboard/src/lib/features/scrybe/ocr.ts b/apps/dashboard/src/lib/features/scrybe/ocr.ts
+deleted file mode 100644
+index 42c3ef2..0000000
+--- a/apps/dashboard/src/lib/features/scrybe/ocr.ts
++++ /dev/null
+@@ -1,150 +0,0 @@
+-// In-browser document scanning for the Dispute Helper.
+-// Everything here runs on the person's own device: the original file is never uploaded.
+-// OCR files are served from our own site (/scrybe/ocr), so no outside service is contacted.
+-import { findInLine } from '@cio/utils/scrybe';
+-
+-export type Box = { x0: number; y0: number; x1: number; y1: number; type: string };
+-
+-const OCR = '/scrybe/ocr';
+-const MAX_W = 2000;
+-const MAX_H = 2600;
+-const MAX_PAGES = 10;
+-
+-type TWorker = { recognize: (img: unknown, o?: unknown, out?: unknown) => Promise<{ data: any }> };
+-let workerP: Promise<TWorker> | null = null;
+-function getWorker() {
+-  workerP ??= (async () => {
+-    const { createWorker } = await import('tesseract.js');
+-    return (await createWorker('eng', 1, {
+-      workerPath: `${OCR}/worker.min.js`,
+-      corePath: OCR,
+-      langPath: OCR,
+-      gzip: true,
+-      workerBlobURL: false
+-    })) as unknown as TWorker;
+-  })();
+-  return workerP;
+-}
+-
+-function fit(w: number, h: number) {
+-  const s = Math.min(1, MAX_W / w, MAX_H / h);
+-  return { w: Math.round(w * s), h: Math.round(h * s) };
+-}
+-
+-function whiteCanvas(w: number, h: number) {
+-  const c = document.createElement('canvas');
+-  c.width = w;
+-  c.height = h;
+-  const ctx = c.getContext('2d')!;
+-  ctx.fillStyle = '#fff';
+-  ctx.fillRect(0, 0, w, h);
+-  return { c, ctx };
+-}
+-
+-/** Turn a photo or PDF into page canvases (max 10 pages), on this device. */
+-export async function fileToPages(file: File): Promise<HTMLCanvasElement[]> {
+-  if (file.type === 'application/pdf') {
+-    const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+-    pdfjs.GlobalWorkerOptions.workerSrc = `${OCR}/pdf.worker.min.mjs`;
+-    const doc = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()), isEvalSupported: false })
+-      .promise;
+-    const out: HTMLCanvasElement[] = [];
+-    for (let n = 1; n <= Math.min(doc.numPages, MAX_PAGES); n++) {
+-      const page = await doc.getPage(n);
+-      const base = page.getViewport({ scale: 1 });
+-      const { w } = fit(base.width * 2.5, base.height * 2.5);
+-      const viewport = page.getViewport({ scale: w / base.width });
+-      const { c, ctx } = whiteCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
+-      await page.render({ canvasContext: ctx, viewport }).promise;
+-      out.push(c);
+-    }
+-    return out;
+-  }
+-  const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' } as ImageBitmapOptions);
+-  const { w, h } = fit(bmp.width, bmp.height);
+-  const { c, ctx } = whiteCanvas(w, h);
+-  ctx.drawImage(bmp, 0, 0, w, h);
+-  bmp.close();
+-  return [c];
+-}
+-
+-/** OCR one page and return boxes around anything that looks private. */
+-export async function detect(canvas: HTMLCanvasElement, skipCovered = false): Promise<Box[]> {
+-  const worker = await getWorker();
+-  const { data } = await worker.recognize(canvas, {}, { blocks: true });
+-  type W = { text: string; bbox: { x0: number; y0: number; x1: number; y1: number } };
+-  const lines: { words: W[] }[] = (data.blocks ?? []).flatMap((b: any) => b.paragraphs.flatMap((p: any) => p.lines));
+-  const boxes: Box[] = [];
+-  for (const line of lines) {
+-    let text = '';
+-    const starts: number[] = [];
+-    for (const w of line.words) {
+-      starts.push(text.length ? text.length + 1 : 0);
+-      text += (text.length ? ' ' : '') + w.text;
+-    }
+-    for (const s of findInLine(text)) {
+-      const hit = line.words.filter((w, i) => starts[i] < s.end && starts[i] + w.text.length > s.start);
+-      if (!hit.length) continue;
+-      boxes.push({
+-        type: s.type,
+-        x0: Math.min(...hit.map((w) => w.bbox.x0)) - 6,
+-        y0: Math.min(...hit.map((w) => w.bbox.y0)) - 6,
+-        x1: Math.max(...hit.map((w) => w.bbox.x1)) + 6,
+-        y1: Math.max(...hit.map((w) => w.bbox.y1)) + 6
+-      });
+-    }
+-  }
+-  const ctx = canvas.getContext('2d')!;
+-  // On a covered copy, a black bar next to a label is already safe; only flag what is still readable.
+-  const stillVisible = (b: Box) => {
+-    if (!skipCovered) return true;
+-    const x = Math.max(0, Math.round(b.x0 + 6));
+-    const y = Math.max(0, Math.round(b.y0 + 6));
+-    const w = Math.max(1, Math.min(canvas.width - x, Math.round(b.x1 - b.x0 - 12)));
+-    const h = Math.max(1, Math.min(canvas.height - y, Math.round(b.y1 - b.y0 - 12)));
+-    const px = ctx.getImageData(x, y, w, h).data;
+-    let dark = 0;
+-    for (let k = 0; k < px.length; k += 4) if (px[k] + px[k + 1] + px[k + 2] < 180) dark++;
+-    return dark / (px.length / 4) < 0.7;
+-  };
+-  return boxes
+-    .filter(stillVisible)
+-    .filter(
+-      (b, i, boxes) =>
+-        !boxes.some(
+-          (o, j) =>
+-            j !== i &&
+-            o.x0 <= b.x0 &&
+-            o.y0 <= b.y0 &&
+-            o.x1 >= b.x1 &&
+-            o.y1 >= b.y1 &&
+-            (j < i || o.x1 - o.x0 > b.x1 - b.x0)
+-        )
+-    );
+-}
+-
+-/** Copy a page and burn solid black boxes into the copy. */
+-export function cover(src: HTMLCanvasElement, boxes: Omit<Box, 'type'>[]) {
+-  const { c, ctx } = whiteCanvas(src.width, src.height);
+-  ctx.drawImage(src, 0, 0);
+-  ctx.fillStyle = '#000';
+-  for (const b of boxes) ctx.fillRect(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0);
+-  return c;
+-}
+-
+-export const toBlob = (c: HTMLCanvasElement) =>
+-  new Promise<Blob>((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error('Could not draw page'))), 'image/png'));
+-
+-/** One PNG for a single page, or an image-only PDF for several. */
+-export async function coveredFile(pages: HTMLCanvasElement[], name: string) {
+-  if (pages.length === 1) return new File([await toBlob(pages[0])], `${name} (covered).png`, { type: 'image/png' });
+-  const { PDFDocument } = await import('pdf-lib');
+-  const pdf = await PDFDocument.create();
+-  for (const c of pages) {
+-    const img = await pdf.embedPng(await (await toBlob(c)).arrayBuffer());
+-    const w = img.width / 2.5;
+-    const h = img.height / 2.5;
+-    pdf.addPage([w, h]).drawImage(img, { x: 0, y: 0, width: w, height: h });
+-  }
+-  return new File([await pdf.save()], `${name} (covered).pdf`, { type: 'application/pdf' });
+-}
+diff --git a/apps/dashboard/src/lib/features/scrybe/situations.ts b/apps/dashboard/src/lib/features/scrybe/situations.ts
+index c0401fa..a1fe751 100644
+--- a/apps/dashboard/src/lib/features/scrybe/situations.ts
++++ b/apps/dashboard/src/lib/features/scrybe/situations.ts
+@@ -6,7 +6,7 @@
+ // Law references are plain-language summaries, not legal advice.
+ // Runs entirely in the browser. Nothing a person picks here is sent or saved.
+ 
+-import type { DisputeKind } from './letters';
++import type { DisputeKind, EnclosureKey } from './letters';
+ 
+ export type Law = { cite: string; plain: string };
+ export type Match = {
+@@ -16,6 +16,7 @@ export type Match = {
+   laws: Law[];
+   steps: string[];
+   letter?: { kind: DisputeKind; reason: string };
++  include?: EnclosureKey[]; // what to mail with the letter (defaults by letter type)
+   urgent?: string;
+ };
+ export type Question = { id: string; ask: string; help?: string; options: { label: string; next: string }[] };
+@@ -215,11 +216,12 @@ export const MATCHES: Record<string, Match> = {
+     laws: [L.fcra611, L.fcra623],
+     steps: [
+       'Find a statement or letter that shows the right balance, limit or date.',
+-      'Cover your private info on it in Step 1, then enclose it.',
++      'Black out all but the last 4 digits of any account number, then enclose a copy.',
+       'Send the dispute to each bureau that shows the error.',
+       proLine
+     ],
+-    letter: { kind: 'bureau', reason: 'Wrong balance or credit limit' }
++    letter: { kind: 'bureau', reason: 'Wrong balance or credit limit' },
++    include: ['report', 'proof']
+   },
+   status: {
+     id: 'status',
+@@ -231,7 +233,8 @@ export const MATCHES: Record<string, Match> = {
+       'Dispute with each bureau that shows it, and with the company that reported it.',
+       proLine
+     ],
+-    letter: { kind: 'bureau', reason: 'Wrong payment status or late payment' }
++    letter: { kind: 'bureau', reason: 'Wrong payment status or late payment' },
++    include: ['report', 'proof']
+   },
+   paid: {
+     id: 'paid',
+@@ -240,11 +243,12 @@ export const MATCHES: Record<string, Match> = {
+     laws: [L.fcra611, L.fcra623],
+     steps: [
+       'Find your payoff or settlement letter, or the payment receipt.',
+-      'Cover your private info on it in Step 1, then enclose it.',
++      'Black out all but the last 4 digits of any account number, then enclose a copy.',
+       'Dispute with each bureau, and ask the company to update it.',
+       proLine
+     ],
+-    letter: { kind: 'bureau', reason: 'Paid or settled but not shown that way' }
++    letter: { kind: 'bureau', reason: 'Paid or settled but not shown that way' },
++    include: ['report', 'payoff']
+   },
+   duplicate: {
+     id: 'duplicate',
+@@ -277,10 +281,11 @@ export const MATCHES: Record<string, Match> = {
+     laws: [L.fcra611],
+     steps: [
+       'Wrong names or addresses can be a sign of mixed files or identity theft.',
+-      'Ask the bureau to correct it. Enclose a covered copy of your ID or a bill showing your address.',
++      'Ask the bureau to correct it. Enclose a copy of your ID or a bill showing your address.',
+       proLine
+     ],
+-    letter: { kind: 'bureau', reason: 'Wrong personal information' }
++    letter: { kind: 'bureau', reason: 'Wrong personal information' },
++    include: ['report', 'id', 'address']
+   },
+   inquiry: {
+     id: 'inquiry',
+@@ -309,10 +314,11 @@ export const MATCHES: Record<string, Match> = {
+     laws: [L.fcra611],
+     steps: [
+       'Get the court record that shows the correct status (for example, satisfied, vacated or dismissed).',
+-      'Enclose a covered copy with your dispute.',
++      'Enclose a copy with your dispute.',
+       proLine
+     ],
+-    letter: { kind: 'bureau', reason: 'Public record is wrong' }
++    letter: { kind: 'bureau', reason: 'Public record is wrong' },
++    include: ['report', 'court']
+   },
+   'idtheft-account': {
+     id: 'idtheft-account',
+@@ -342,7 +348,8 @@ export const MATCHES: Record<string, Match> = {
+       "Don't agree to pay or confirm the debt is yours.",
+       proLine
+     ],
+-    letter: { kind: 'collector', reason: 'Result of identity theft' }
++    letter: { kind: 'collector', reason: 'Result of identity theft' },
++    include: ['collectorLetter', 'idreport']
+   },
+   'debt-not-mine': {
+     id: 'debt-not-mine',
+@@ -362,8 +369,9 @@ export const MATCHES: Record<string, Match> = {
+     title: 'A collector is asking about a debt you already paid',
+     cfpb: { product: DC, issue: 'Attempts to collect debt not owed', subIssue: 'Debt was paid' },
+     laws: [L.fdcpa807, L.fdcpa809],
+-    steps: ['Find your payment proof or settlement letter and enclose a covered copy.', 'Dispute in writing.', proLine],
+-    letter: { kind: 'collector', reason: 'Paid or settled but not shown that way' }
++    steps: ['Find your payment proof or settlement letter and enclose a copy.', 'Dispute in writing.', proLine],
++    letter: { kind: 'collector', reason: 'Paid or settled but not shown that way' },
++    include: ['collectorLetter', 'payoff']
+   },
+   'debt-bankruptcy': {
+     id: 'debt-bankruptcy',
+@@ -375,11 +383,12 @@ export const MATCHES: Record<string, Match> = {
+     },
+     laws: [L.fdcpa807],
+     steps: [
+-      'Find your discharge order and enclose a covered copy.',
++      'Find your discharge order and enclose a copy.',
+       'Dispute in writing, and talk to the attorney who handled your bankruptcy or legal aid.',
+       proLine
+     ],
+-    letter: { kind: 'collector', reason: 'Debt was discharged in bankruptcy' }
++    letter: { kind: 'collector', reason: 'Debt was discharged in bankruptcy' },
++    include: ['collectorLetter', 'discharge']
+   },
+   'wrong-amount': {
+     id: 'wrong-amount',
+@@ -391,7 +400,8 @@ export const MATCHES: Record<string, Match> = {
+       'Dispute in writing and enclose any proof you have.',
+       proLine
+     ],
+-    letter: { kind: 'collector', reason: 'Wrong amount' }
++    letter: { kind: 'collector', reason: 'Wrong amount' },
++    include: ['collectorLetter', 'proof']
+   },
+   validation: {
+     id: 'validation',
+@@ -514,7 +524,8 @@ export const MATCHES: Record<string, Match> = {
+       'File a CFPB complaint at consumerfinance.gov/complaint.',
+       proLine
+     ],
+-    letter: { kind: 'company', reason: 'Wrong payment status or late payment' }
++    letter: { kind: 'company', reason: 'Wrong payment status or late payment' },
++    include: ['report', 'proof', 'priorResult']
+   },
+   late: {
+     id: 'late',
+@@ -560,7 +571,8 @@ export const MATCHES: Record<string, Match> = {
+       'Dispute it again and enclose the earlier result letter.',
+       proLine
+     ],
+-    letter: { kind: 'bureau', reason: 'Item was removed but came back' }
++    letter: { kind: 'bureau', reason: 'Item was removed but came back' },
++    include: ['report', 'priorResult']
+   },
+   'get-report': {
+     id: 'get-report',
+diff --git a/apps/dashboard/src/routes/(app)/lms/disputes/+page.svelte b/apps/dashboard/src/routes/(app)/lms/disputes/+page.svelte
+index d918942..03b3c52 100644
+--- a/apps/dashboard/src/routes/(app)/lms/disputes/+page.svelte
++++ b/apps/dashboard/src/routes/(app)/lms/disputes/+page.svelte
+@@ -10,8 +10,7 @@
+     <Page.HeaderContent>
+       <Page.Title>Dispute Helper</Page.Title>
+       <p class="ui:text-muted-foreground text-sm">
+-        Black out private details on your documents, then turn what is wrong on your credit report into a dispute
+-        letter.
++        Answer a few questions, see what applies to you, and get a dispute letter ready to print.
+       </p>
+     </Page.HeaderContent>
+   </Page.Header>
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 03b1710..ccff10b 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -118,18 +118,12 @@ importers:
+       '@modelcontextprotocol/sdk':
+         specifier: ^1.27.1
+         version: 1.30.0(zod@4.2.1)
+-      '@napi-rs/canvas':
+-        specifier: 0.1.65
+-        version: 0.1.65
+       '@scalar/hono-api-reference':
+         specifier: ^0.9.18
+         version: 0.9.30(hono@4.11.3)
+       '@sentry/node':
+         specifier: ^10.53.1
+         version: 10.53.1
+-      '@tesseract.js-data/eng':
+-        specifier: 1.0.0
+-        version: 1.0.0
+       ai:
+         specifier: ^6.0.158
+         version: 6.0.158(zod@4.2.1)
+@@ -166,18 +160,6 @@ importers:
+       nanoid:
+         specifier: ^5.1.5
+         version: 5.1.6
+-      pdf-lib:
+-        specifier: 1.17.1
+-        version: 1.17.1
+-      pdfjs-dist:
+-        specifier: 4.10.38
+-        version: 4.10.38
+-      sharp:
+-        specifier: 0.34.5
+-        version: 0.34.5
+-      tesseract.js:
+-        specifier: 5.1.1
+-        version: 5.1.1(encoding@0.1.13)
+       tldts:
+         specifier: ^6.1.86
+         version: 6.1.86
+@@ -390,9 +372,6 @@ importers:
+       '@tailwindcss/postcss':
+         specifier: ^4.1.17
+         version: 4.1.18
+-      '@tesseract.js-data/eng':
+-        specifier: 1.0.0
+-        version: 1.0.0
+       '@types/pluralize':
+         specifier: 0.0.30
+         version: 0.0.30
+@@ -480,12 +459,6 @@ importers:
+       papaparse:
+         specifier: ^5.4.1
+         version: 5.5.3
+-      pdf-lib:
+-        specifier: 1.17.1
+-        version: 1.17.1
+-      pdfjs-dist:
+-        specifier: 4.10.38
+-        version: 4.10.38
+       pluralize:
+         specifier: ^8.0.0
+         version: 8.0.0
+@@ -513,12 +486,6 @@ importers:
+       sveltekit-i18n:
+         specifier: ^2.4.2
+         version: 2.4.2(svelte@5.56.9(@typescript-eslint/types@8.50.1))
+-      tesseract.js:
+-        specifier: 5.1.1
+-        version: 5.1.1(encoding@0.1.13)
+-      tesseract.js-core:
+-        specifier: 5.1.1
+-        version: 5.1.1
+       tldts:
+         specifier: ^6.1.41
+         version: 6.1.86
+@@ -567,7 +534,7 @@ importers:
+         version: 6.0.3(rollup@4.54.0)
+       '@sveltejs/adapter-cloudflare':
+         specifier: ^7.2.8
+-        version: 7.2.8(@sveltejs/kit@2.49.2(@opentelemetry/api@1.9.1)(@sveltejs/vite-plugin-svelte@4.0.4(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(wrangler@4.21.2(@cloudflare/workers-types@4.20260511.1))
++        version: 7.2.8(@sveltejs/kit@2.49.2(@opentelemetry/api@1.9.1)(@sveltejs/vite-plugin-svelte@4.0.4(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(wrangler@4.21.2(@cloudflare/workers-types@4.20260511.1)(bufferutil@4.1.0)(utf-8-validate@6.0.6))
+       '@sveltejs/kit':
+         specifier: ^2.5.27
+         version: 2.49.2(@opentelemetry/api@1.9.1)(@sveltejs/vite-plugin-svelte@4.0.4(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1))
+@@ -5370,75 +5337,6 @@ packages:
+     cpu: [x64]
+     os: [win32]
+ 
+-  '@napi-rs/canvas-android-arm64@0.1.65':
+-    resolution: {integrity: sha512-ZYwqFYEKcT5Zr8lbiaJNJj/poLaeK2TncolY914r+gD2TJNeP7ZqvE7A2SX/1C9MB4E3DQEwm3YhL3WEf0x3MQ==}
+-    engines: {node: '>= 10'}
+-    cpu: [arm64]
+-    os: [android]
+-
+-  '@napi-rs/canvas-darwin-arm64@0.1.65':
+-    resolution: {integrity: sha512-Pg1pfiJEyDIsX+V0QaJPRWvXbw5zmWAk3bivFCvt/5pwZb37/sT6E/RqPHT9NnqpDyKW6SriwY9ypjljysUA1Q==}
+-    engines: {node: '>= 10'}
+-    cpu: [arm64]
+-    os: [darwin]
+-
+-  '@napi-rs/canvas-darwin-x64@0.1.65':
+-    resolution: {integrity: sha512-3Tr+/HjdJN7Z/VKIcsxV2DvDIibZCExgfYTgljCkUSFuoI7iNkOE6Dc1Q6j212EB9PeO8KmfrViBqHYT6IwWkA==}
+-    engines: {node: '>= 10'}
+-    cpu: [x64]
+-    os: [darwin]
+-
+-  '@napi-rs/canvas-linux-arm-gnueabihf@0.1.65':
+-    resolution: {integrity: sha512-3KP+dYObH7CVkZMZWwk1WX9jRjL+EKdQtD43H8MOI+illf+dwqLlecdQ4d9bQRIxELKJ8dyPWY4fOp/Ngufrdg==}
+-    engines: {node: '>= 10'}
+-    cpu: [arm]
+-    os: [linux]
+-
+-  '@napi-rs/canvas-linux-arm64-gnu@0.1.65':
+-    resolution: {integrity: sha512-Ka3StKz7Dq7kjTF3nNJCq43UN/VlANS7qGE3dWkn1d+tQNsCRy/wRmyt1TUFzIjRqcTFMQNRbgYq84+53UBA0A==}
+-    engines: {node: '>= 10'}
+-    cpu: [arm64]
+-    os: [linux]
+-    libc: [glibc]
+-
+-  '@napi-rs/canvas-linux-arm64-musl@0.1.65':
+-    resolution: {integrity: sha512-O4xMASm2JrmqYoiDyxVWi+z5C14H+oVEag2rZ5iIA67dhWqYZB+iO7wCFpBYRj31JPBR29FOsu6X9zL+DwBFdw==}
+-    engines: {node: '>= 10'}
+-    cpu: [arm64]
+-    os: [linux]
+-    libc: [musl]
+-
+-  '@napi-rs/canvas-linux-riscv64-gnu@0.1.65':
+-    resolution: {integrity: sha512-dblWDaA59ZU8bPbkfM+riSke7sFbNZ70LEevUdI5rgiFEUzYUQlU34gSBzemTACj5rCWt1BYeu0GfkLSjNMBSw==}
+-    engines: {node: '>= 10'}
+-    cpu: [riscv64]
+-    os: [linux]
+-    libc: [glibc]
+-
+-  '@napi-rs/canvas-linux-x64-gnu@0.1.65':
+-    resolution: {integrity: sha512-wsp+atutw13OJXGU3DDkdngtBDoEg01IuK5xMe0L6VFPV8maGkh17CXze078OD5QJOc6kFyw3DDscMLOPF8+oA==}
+-    engines: {node: '>= 10'}
+-    cpu: [x64]
+-    os: [linux]
+-    libc: [glibc]
+-
+-  '@napi-rs/canvas-linux-x64-musl@0.1.65':
+-    resolution: {integrity: sha512-odX+nN+IozWzhdj31INcHz3Iy9+EckNw+VqsZcaUxZOTu7/3FmktRNI6aC1qe5minZNv1m05YOS1FVf7fvmjlA==}
+-    engines: {node: '>= 10'}
+-    cpu: [x64]
+-    os: [linux]
+-    libc: [musl]
+-
+-  '@napi-rs/canvas-win32-x64-msvc@0.1.65':
+-    resolution: {integrity: sha512-RZQX3luWnlNWgdMnLMQ1hyfQraeAn9lnxWWVCHuUM4tAWEV8UDdeb7cMwmJW7eyt8kAosmjeHt3cylQMHOxGFg==}
+-    engines: {node: '>= 10'}
+-    cpu: [x64]
+-    os: [win32]
+-
+-  '@napi-rs/canvas@0.1.65':
+-    resolution: {integrity: sha512-YcFhXQcp+b2d38zFOJNbpyPHnIL7KAEkhJQ+UeeKI5IpE9B8Cpf/M6RiHPQXSsSqnYbrfFylnW49dyh2oeSblQ==}
+-    engines: {node: '>= 10'}
+-
+   '@napi-rs/wasm-runtime@1.1.6':
+     resolution: {integrity: sha512-ZLv/JdUfkvOy9eCnnBaGfiO+XimbjebAeO+MRQqD/B+FR1tnRN0tpKSJHRbE8sFfS6aqsXZ67TQjfwfsxULVbg==}
+     peerDependencies:
+@@ -5938,12 +5836,6 @@ packages:
+     resolution: {integrity: sha512-dfUnCxiN9H4ap84DvD2ubjw+3vUNpstxa0TneY/Paat8a3R4uQZDLSvWjmznAY/DoahqTHl9V46HF/Zs3F29pg==}
+     engines: {node: '>= 10.0.0'}
+ 
+-  '@pdf-lib/standard-fonts@1.0.0':
+-    resolution: {integrity: sha512-hU30BK9IUN/su0Mn9VdlVKsWBS6GyhVfqjwl1FjZN4TxP6cCw0jP2w7V3Hf5uX7M0AZJ16vey9yE0ny7Sa59ZA==}
+-
+-  '@pdf-lib/upng@1.0.1':
+-    resolution: {integrity: sha512-dQK2FUMQtowVP00mtIksrlZhdFXQZPC+taih1q4CvPZ5vqdxR/LKBaFg0oAfzd1GlHZXXSPdQfzQnt+ViGvEIQ==}
+-
+   '@pierre/diffs@1.4.1':
+     resolution: {integrity: sha512-rzvY9FeeYdGtVcErjNsW6tnrjpMb0DvGtgCFNuMoYT8wufE+gO1ZXAzKAc2VPRBS3Rl5HELEQ38WDlis4qZHkQ==}
+     peerDependencies:
+@@ -8214,9 +8106,6 @@ packages:
+     resolution: {integrity: sha512-CJrWtr6L9TVzEImm9S7dQINx+xJcYP/aDkIi6gnaWtIgbZs1pnzsE0yJc2noqXZ+yAOqLx3TBGpBEs9tS0P9/A==}
+     engines: {node: '>=12'}
+ 
+-  '@tesseract.js-data/eng@1.0.0':
+-    resolution: {integrity: sha512-mbTumm6KQPUHyzTPQaF3ObXYnx0SqqfV2nabqFVQBwD6Kl7PhGSLSzOlfFTWy0P3BjghaSKA2W9GB19Jk+ZcTg==}
+-
+   '@testing-library/dom@10.4.0':
+     resolution: {integrity: sha512-pemlzrSESWbdAloYml3bAJMEfNh1Z7EduzqPKprCH5S341frlpYnUEW0H72dLxa6IsYr+mPno20GiSm+h9dEdQ==}
+     engines: {node: '>=18'}
+@@ -9667,9 +9556,6 @@ packages:
+       typesense:
+         optional: true
+ 
+-  bmp-js@0.1.0:
+-    resolution: {integrity: sha512-vHdS19CnY3hwiNdkaqk93DvjVLfbEcI8mys4UjuWrlX1haDmroo8o4xCzh4wD6DGV6HxRCyauwhHRqMTfERtjw==}
+-
+   body-parser@1.20.4:
+     resolution: {integrity: sha512-ZTgYYLMOXY9qKU/57FAo8F+HA2dGX7bqGc71txDRC1rS4frdFI5R7NhluHxH6M0YItAP0sHB4uqAOcYKxO6uGA==}
+     engines: {node: '>= 0.8', npm: 1.2.8000 || >= 1.4.16}
+@@ -12010,9 +11896,6 @@ packages:
+     resolution: {integrity: sha512-+XSoyS05OdBbhFuELhgTCpFNHkpBOJqtsZfUFFpe5QTw+9Sjbh8zitxhQkYAo6wV7e1Vb8cAPvpCk9jGam/82g==}
+     engines: {node: '>= 0.4'}
+ 
+-  is-electron@2.2.2:
+-    resolution: {integrity: sha512-FO/Rhvz5tuw4MCWkpMzHFKWD2LsfHzIb7i6MdPYZ/KW7AlxawyLkqdy+jPZP1WubqEADE3O4FUENlJHDfQASRg==}
+-
+   is-extendable@0.1.1:
+     resolution: {integrity: sha512-5BMULNob1vgFX6EjQw5izWDxrecWK9AM72rugNr0TFldMOi0fj6Jk+zeKIt0xGj4cEfQIJth4w3OKWOJ4f+AFw==}
+     engines: {node: '>=0.10.0'}
+@@ -12142,9 +12025,6 @@ packages:
+   is-unsafe@2.0.2:
+     resolution: {integrity: sha512-HgbIHPBH0KHHCcjLfGsCvhtPTVxjaAZlXjwdz7/GQC40SjSe4sfQsar8J5VFo8JOSbarkpV0OLG95bbaNd9aAQ==}
+ 
+-  is-url@1.2.4:
+-    resolution: {integrity: sha512-ITvGim8FhRiYe4IQ5uHSkj7pVaPDrCTkNd3yq3cV7iZAcJdHTUMPMEHcqSOy9xZ9qFenQCvi+2wjH9a1nXqHww==}
+-
+   is-valid-domain@0.1.6:
+     resolution: {integrity: sha512-ZKtq737eFkZr71At8NxOFcP9O1K89gW3DkdrGMpp1upr/ueWjj+Weh4l9AI4rN0Gt8W2M1w7jrG2b/Yv83Ljpg==}
+ 
+@@ -13489,10 +13369,6 @@ packages:
+   openapi-types@12.1.3:
+     resolution: {integrity: sha512-N4YtSYJqghVu4iek2ZUvcN/0aqH1kRDuNqzcycDxhOUpg7GdvLa2F3DgS6yBNhInhv2r/6I0Flkn7CqL8+nIcw==}
+ 
+-  opencollective-postinstall@2.0.3:
+-    resolution: {integrity: sha512-8AV/sCtuzUeTo8gQK5qDZzARrulB3egtLzFgteqB2tcT4Mw7B8Kt7JcDHmltjz6FOAHsvTevk70gZEbhM4ZS9Q==}
+-    hasBin: true
+-
+   option@0.2.4:
+     resolution: {integrity: sha512-pkEqbDyl8ou5cpq+VsnQbe/WlEy5qS7xPzMS1U55OCG9KPvwFD46zDbxQIj3egJSFc3D+XhYOPUzz49zQAVy7A==}
+ 
+@@ -13717,17 +13593,10 @@ packages:
+     resolution: {integrity: sha512-//nshmD55c46FuFw26xV/xFAaB5HF9Xdap7HJBBnrKdAd6/GxDBaNA1870O79+9ueg61cZLSVc+OaFlfmObYVQ==}
+     engines: {node: '>= 14.16'}
+ 
+-  pdf-lib@1.17.1:
+-    resolution: {integrity: sha512-V/mpyJAoTsN4cnP31vc0wfNA1+p20evqqnap0KLoRUN0Yk/p3wN52DOEsL4oBFcLdb76hlpKPtzJIgo67j/XLw==}
+-
+   pdf-parse@1.1.4:
+     resolution: {integrity: sha512-XRIRcLgk6ZnUbsHsYXExMw+krrPE81hJ6FQPLdBNhhBefqIQKXu/WeTgNBGSwPrfU0v+UCEwn7AoAUOsVKHFvQ==}
+     engines: {node: '>=6.8.1'}
+ 
+-  pdfjs-dist@4.10.38:
+-    resolution: {integrity: sha512-/Y3fcFrXEAsMjJXeL9J8+ZG9U01LbuWaYypvDW2ycW1jL269L3js3DVBjDJ0Up9Np1uqDXsDrRihHANhZOlwdQ==}
+-    engines: {node: '>=20'}
+-
+   perfect-debounce@2.1.0:
+     resolution: {integrity: sha512-LjgdTytVFXeUgtHZr9WYViYSM/g8MkcTPYDlPa3cDqMirHjKiSZPYd6DoL7pK8AJQr+uWkQvCjHNdiMqsrJs+g==}
+ 
+@@ -15340,12 +15209,6 @@ packages:
+     resolution: {integrity: sha512-9FcyK4PA6+WbzlTM9WhQm6vB5W7cP7dUiPsv1g7YDwEQnQ1CGpK3MGlKk/ITVWMk05kHZuBhmVhiv8LZoy/PFQ==}
+     engines: {node: '>=18'}
+ 
+-  tesseract.js-core@5.1.1:
+-    resolution: {integrity: sha512-KX3bYSU5iGcO1XJa+QGPbi+Zjo2qq6eBhNjSGR5E5q0JtzkoipJKOUQD7ph8kFyteCEfEQ0maWLu8MCXtvX5uQ==}
+-
+-  tesseract.js@5.1.1:
+-    resolution: {integrity: sha512-lzVl/Ar3P3zhpUT31NjqeCo1f+D5+YfpZ5J62eo2S14QNVOmHBTtbchHm/YAbOOOzCegFnKf4B3Qih9LuldcYQ==}
+-
+   test-exclude@6.0.0:
+     resolution: {integrity: sha512-cAGWPIyOHU6zlmg88jwm7VRyXnMN7iV68OGAbYDk/Mh/xC/pzVPlQtY6ngoIH/5/tciuhGfvESU8GrHrcxD56w==}
+     engines: {node: '>=8'}
+@@ -15443,9 +15306,6 @@ packages:
+   tldts-core@6.1.86:
+     resolution: {integrity: sha512-Je6p7pkk+KMzMv2XXKmAE3McmolOQFdxkKw0R8EYNr7sELW46JqnNeTX8ybPiQgvg1ymCoF8LXs5fzFaZvJPTA==}
+ 
+-  tldts-core@7.0.27:
+-    resolution: {integrity: sha512-YQ7uPjgWUibIK6DW5lrKujGwUKhLevU4hcGbP5O6TcIUb+oTjJYJVWPS4nZsIHrEEEG6myk/oqAJUEQmpZrHsg==}
+-
+   tldts-core@7.4.19:
+     resolution: {integrity: sha512-goNXV6Ho9TIOfpJZanTd6CKG5DyYgYAL+k+22T0SLh8l6+KHIfBUPFuePuSZv05UttIaaLmI9tb7TmGIdK5AkQ==}
+ 
+@@ -15453,10 +15313,6 @@ packages:
+     resolution: {integrity: sha512-WMi/OQ2axVTf/ykqCQgXiIct+mSQDFdH2fkwhPwgEwvJ1kSzZRiinb0zF2Xb8u4+OqPChmyI6MEu4EezNJz+FQ==}
+     hasBin: true
+ 
+-  tldts@7.0.27:
+-    resolution: {integrity: sha512-I4FZcVFcqCRuT0ph6dCDpPuO4Xgzvh+spkcTr1gK7peIvxWauoloVO0vuy1FQnijT63ss6AsHB6+OIM4aXHbPg==}
+-    hasBin: true
+-
+   tldts@7.4.19:
+     resolution: {integrity: sha512-48dH6aSpQnpbzDUc4vIQZ1VjB8tkK+e8c1yx05/SZK+rkssgjEOlxDd/yU8/a4vGYQ9vRgJr9dwMq9TJ0b3X2Q==}
+     hasBin: true
+@@ -16379,9 +16235,6 @@ packages:
+     engines: {node: '>=12.0.0'}
+     hasBin: true
+ 
+-  wasm-feature-detect@1.9.0:
+-    resolution: {integrity: sha512-zonE+xlIIYtxPy++L24ow0hAD8CICb4+FgPyROd3buyXIqsJvUEDkBgfCCoXOd1Hu3DUr0GOfnPIdcGV+YpNaA==}
+-
+   weakmap-polyfill@2.0.4:
+     resolution: {integrity: sha512-ZzxBf288iALJseijWelmECm/1x7ZwQn3sMYIkDr2VvZp7r6SEKuT8D0O9Wiq6L9Nl5mazrOMcmiZE/2NCenaxw==}
+     engines: {node: '>=8.10.0'}
+@@ -16704,9 +16557,6 @@ packages:
+   zimmerframe@1.1.4:
+     resolution: {integrity: sha512-B58NGBEoc8Y9MWWCQGl/gq9xBCe4IiKM0a2x7GZdQKOW5Exr8S1W24J6OgM1njK8xCRGvAJIL/MxXHf6SkmQKQ==}
+ 
+-  zlibjs@0.3.1:
+-    resolution: {integrity: sha512-+J9RrgTKOmlxFSDHo0pI1xM6BLVUv+o0ZT9ANtCxGkjIVCCUdx9alUF8Gm+dGLKbkkkidWIHFDZHDMpfITt4+w==}
+-
+   zod-openapi@5.4.5:
+     resolution: {integrity: sha512-DVLBNsnggh8k/Yq7qp+NeQCH6JuLIyGzUQWA1wN5+7DpQJSwC7WYR/2lE6uQDmGcS/X6l4tUyYFpeG4nk3nOpA==}
+     engines: {node: '>=20'}
+@@ -18702,6 +18552,11 @@ snapshots:
+     optionalDependencies:
+       '@opentelemetry/api': 1.9.1
+ 
++  '@better-auth/drizzle-adapter@1.7.13(@better-auth/core@1.7.13(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.1)(better-call@1.4.4(zod@4.2.1))(jose@6.2.13)(kysely@0.29.7)(nanostores@1.5.5))(@better-auth/utils@0.5.1)':
++    dependencies:
++      '@better-auth/core': 1.7.13(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.1)(better-call@1.4.4(zod@4.2.1))(jose@6.2.13)(kysely@0.29.7)(nanostores@1.5.5)
++      '@better-auth/utils': 0.5.1
++
+   '@better-auth/drizzle-adapter@1.7.13(@better-auth/core@1.7.13(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.1)(better-call@1.4.4(zod@4.2.1))(jose@6.2.13)(kysely@0.29.7)(nanostores@1.5.5))(@better-auth/utils@0.5.1)(drizzle-orm@0.44.7(@cloudflare/workers-types@4.20260511.1)(@opentelemetry/api@1.9.1)(@types/pg@8.16.0)(kysely@0.29.7)(pg@8.18.0)(postgres@3.4.7))':
+     dependencies:
+       '@better-auth/core': 1.7.13(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.1)(better-call@1.4.4(zod@4.2.1))(jose@6.2.13)(kysely@0.29.7)(nanostores@1.5.5)
+@@ -19636,7 +19491,7 @@ snapshots:
+   '@eslint/config-array@0.21.1':
+     dependencies:
+       '@eslint/object-schema': 2.1.7
+-      debug: 4.4.3(supports-color@10.2.2)
++      debug: 4.4.3
+       minimatch: 3.1.2
+     transitivePeerDependencies:
+       - supports-color
+@@ -19666,7 +19521,7 @@ snapshots:
+   '@eslint/eslintrc@3.3.3':
+     dependencies:
+       ajv: 6.12.6
+-      debug: 4.4.3(supports-color@10.2.2)
++      debug: 4.4.3
+       espree: 10.4.0
+       globals: 14.0.0
+       ignore: 5.3.2
+@@ -20469,49 +20324,6 @@ snapshots:
+   '@msgpackr-extract/msgpackr-extract-win32-x64@3.0.3':
+     optional: true
+ 
+-  '@napi-rs/canvas-android-arm64@0.1.65':
+-    optional: true
+-
+-  '@napi-rs/canvas-darwin-arm64@0.1.65':
+-    optional: true
+-
+-  '@napi-rs/canvas-darwin-x64@0.1.65':
+-    optional: true
+-
+-  '@napi-rs/canvas-linux-arm-gnueabihf@0.1.65':
+-    optional: true
+-
+-  '@napi-rs/canvas-linux-arm64-gnu@0.1.65':
+-    optional: true
+-
+-  '@napi-rs/canvas-linux-arm64-musl@0.1.65':
+-    optional: true
+-
+-  '@napi-rs/canvas-linux-riscv64-gnu@0.1.65':
+-    optional: true
+-
+-  '@napi-rs/canvas-linux-x64-gnu@0.1.65':
+-    optional: true
+-
+-  '@napi-rs/canvas-linux-x64-musl@0.1.65':
+-    optional: true
+-
+-  '@napi-rs/canvas-win32-x64-msvc@0.1.65':
+-    optional: true
+-
+-  '@napi-rs/canvas@0.1.65':
+-    optionalDependencies:
+-      '@napi-rs/canvas-android-arm64': 0.1.65
+-      '@napi-rs/canvas-darwin-arm64': 0.1.65
+-      '@napi-rs/canvas-darwin-x64': 0.1.65
+-      '@napi-rs/canvas-linux-arm-gnueabihf': 0.1.65
+-      '@napi-rs/canvas-linux-arm64-gnu': 0.1.65
+-      '@napi-rs/canvas-linux-arm64-musl': 0.1.65
+-      '@napi-rs/canvas-linux-riscv64-gnu': 0.1.65
+-      '@napi-rs/canvas-linux-x64-gnu': 0.1.65
+-      '@napi-rs/canvas-linux-x64-musl': 0.1.65
+-      '@napi-rs/canvas-win32-x64-msvc': 0.1.65
+-
+   '@napi-rs/wasm-runtime@1.1.6(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.1)':
+     dependencies:
+       '@emnapi/core': 1.11.1
+@@ -20965,14 +20777,6 @@ snapshots:
+       '@parcel/watcher-win32-ia32': 2.5.1
+       '@parcel/watcher-win32-x64': 2.5.1
+ 
+-  '@pdf-lib/standard-fonts@1.0.0':
+-    dependencies:
+-      pako: 1.0.11
+-
+-  '@pdf-lib/upng@1.0.1':
+-    dependencies:
+-      pako: 1.0.11
+-
+   '@pierre/diffs@1.4.1(@shikijs/themes@4.4.3)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
+     dependencies:
+       '@pierre/theme': 2.0.0
+@@ -22806,6 +22610,13 @@ snapshots:
+       '@sveltejs/kit': 2.49.2(@opentelemetry/api@1.9.1)(@sveltejs/vite-plugin-svelte@6.2.1(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@8.1.4(@types/node@24.10.4)(esbuild@0.28.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)))(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@8.1.4(@types/node@24.10.4)(esbuild@0.28.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))
+       import-meta-resolve: 4.2.0
+ 
++  '@sveltejs/adapter-cloudflare@7.2.8(@sveltejs/kit@2.49.2(@opentelemetry/api@1.9.1)(@sveltejs/vite-plugin-svelte@4.0.4(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(wrangler@4.21.2(@cloudflare/workers-types@4.20260511.1)(bufferutil@4.1.0)(utf-8-validate@6.0.6))':
++    dependencies:
++      '@cloudflare/workers-types': 4.20260511.1
++      '@sveltejs/kit': 2.49.2(@opentelemetry/api@1.9.1)(@sveltejs/vite-plugin-svelte@4.0.4(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1))
++      worktop: 0.8.0-next.18
++      wrangler: 4.21.2(@cloudflare/workers-types@4.20260511.1)(bufferutil@4.1.0)(utf-8-validate@6.0.6)
++
+   '@sveltejs/adapter-cloudflare@7.2.8(@sveltejs/kit@2.49.2(@opentelemetry/api@1.9.1)(@sveltejs/vite-plugin-svelte@4.0.4(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(wrangler@4.21.2(@cloudflare/workers-types@4.20260511.1))':
+     dependencies:
+       '@cloudflare/workers-types': 4.20260511.1
+@@ -23534,7 +23345,7 @@ snapshots:
+       '@tanstack/router-core': 1.143.4
+       '@tanstack/router-utils': 1.141.0
+       '@tanstack/virtual-file-routes': 1.141.0
+-      prettier: 3.6.2
++      prettier: 3.8.2
+       recast: 0.23.11
+       source-map: 0.7.6
+       tsx: 4.21.0
+@@ -23755,8 +23566,6 @@ snapshots:
+   '@tanstack/virtual-file-routes@1.141.0':
+     optional: true
+ 
+-  '@tesseract.js-data/eng@1.0.0': {}
+-
+   '@testing-library/dom@10.4.0':
+     dependencies:
+       '@babel/code-frame': 7.27.1
+@@ -24399,7 +24208,7 @@ snapshots:
+       '@typescript-eslint/type-utils': 7.0.1(eslint@9.39.2(jiti@2.7.0))(typescript@5.9.3)
+       '@typescript-eslint/utils': 7.0.1(eslint@9.39.2(jiti@2.7.0))(typescript@5.9.3)
+       '@typescript-eslint/visitor-keys': 7.0.1
+-      debug: 4.4.3(supports-color@10.2.2)
++      debug: 4.4.3
+       eslint: 9.39.2(jiti@2.7.0)
+       graphemer: 1.4.0
+       ignore: 5.3.2
+@@ -24433,7 +24242,7 @@ snapshots:
+       '@typescript-eslint/types': 7.0.1
+       '@typescript-eslint/typescript-estree': 7.0.1(typescript@5.9.3)
+       '@typescript-eslint/visitor-keys': 7.0.1
+-      debug: 4.4.3(supports-color@10.2.2)
++      debug: 4.4.3
+       eslint: 9.39.2(jiti@2.7.0)
+     optionalDependencies:
+       typescript: 5.9.3
+@@ -24479,7 +24288,7 @@ snapshots:
+     dependencies:
+       '@typescript-eslint/typescript-estree': 7.0.1(typescript@5.9.3)
+       '@typescript-eslint/utils': 7.0.1(eslint@9.39.2(jiti@2.7.0))(typescript@5.9.3)
+-      debug: 4.4.3(supports-color@10.2.2)
++      debug: 4.4.3
+       eslint: 9.39.2(jiti@2.7.0)
+       ts-api-utils: 1.4.3(typescript@5.9.3)
+     optionalDependencies:
+@@ -24507,7 +24316,7 @@ snapshots:
+     dependencies:
+       '@typescript-eslint/types': 7.0.1
+       '@typescript-eslint/visitor-keys': 7.0.1
+-      debug: 4.4.3(supports-color@10.2.2)
++      debug: 4.4.3
+       globby: 11.1.0
+       is-glob: 4.0.3
+       minimatch: 9.0.3
+@@ -24687,7 +24496,7 @@ snapshots:
+     dependencies:
+       '@ampproject/remapping': 2.3.0
+       '@bcoe/v8-coverage': 0.2.3
+-      debug: 4.4.3(supports-color@10.2.2)
++      debug: 4.4.3
+       istanbul-lib-coverage: 3.2.2
+       istanbul-lib-report: 3.0.1
+       istanbul-lib-source-maps: 5.0.6
+@@ -25463,7 +25272,7 @@ snapshots:
+   better-auth@1.7.13(@opentelemetry/api@1.9.1)(@sveltejs/kit@2.49.2(@opentelemetry/api@1.9.1)(@sveltejs/vite-plugin-svelte@4.0.4(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(@tanstack/react-start@1.143.4(crossws@0.4.1(srvx@0.9.8))(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(vite@5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)))(drizzle-kit@0.31.8)(pg@8.18.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(solid-js@1.9.10)(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vitest@1.6.1(@types/node@24.10.4)(jsdom@29.0.1(@noble/hashes@2.4.0))(lightningcss@1.32.0)(sass@1.97.1))(vue@3.5.26(typescript@5.9.3)):
+     dependencies:
+       '@better-auth/core': 1.7.13(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.1)(better-call@1.4.4(zod@4.2.1))(jose@6.2.13)(kysely@0.29.7)(nanostores@1.5.5)
+-      '@better-auth/drizzle-adapter': 1.7.13(@better-auth/core@1.7.13(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.1)(better-call@1.4.4(zod@4.2.1))(jose@6.2.13)(kysely@0.29.7)(nanostores@1.5.5))(@better-auth/utils@0.5.1)(drizzle-orm@0.44.7(@cloudflare/workers-types@4.20260511.1)(@opentelemetry/api@1.9.1)(@types/pg@8.16.0)(kysely@0.29.7)(pg@8.18.0)(postgres@3.4.7))
++      '@better-auth/drizzle-adapter': 1.7.13(@better-auth/core@1.7.13(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.1)(better-call@1.4.4(zod@4.2.1))(jose@6.2.13)(kysely@0.29.7)(nanostores@1.5.5))(@better-auth/utils@0.5.1)
+       '@better-auth/kysely-adapter': 1.7.13(@better-auth/core@1.7.13(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.1)(better-call@1.4.4(zod@4.2.1))(jose@6.2.13)(kysely@0.29.7)(nanostores@1.5.5))(@better-auth/utils@0.5.1)(kysely@0.29.7)
+       '@better-auth/memory-adapter': 1.7.13(@better-auth/core@1.7.13(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.1)(better-call@1.4.4(zod@4.2.1))(jose@6.2.13)(kysely@0.29.7)(nanostores@1.5.5))(@better-auth/utils@0.5.1)
+       '@better-auth/mongo-adapter': 1.7.13(@better-auth/core@1.7.13(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.1)(better-call@1.4.4(zod@4.2.1))(jose@6.2.13)(kysely@0.29.7)(nanostores@1.5.5))(@better-auth/utils@0.5.1)
+@@ -25740,8 +25549,6 @@ snapshots:
+       - ws
+       - yaml
+ 
+-  bmp-js@0.1.0: {}
+-
+   body-parser@1.20.4:
+     dependencies:
+       bytes: 3.1.2
+@@ -25763,7 +25570,7 @@ snapshots:
+     dependencies:
+       bytes: 3.1.2
+       content-type: 1.0.5
+-      debug: 4.4.3(supports-color@10.2.2)
++      debug: 4.4.3
+       http-errors: 2.0.1
+       iconv-lite: 0.7.2
+       on-finished: 2.4.1
+@@ -26640,6 +26447,10 @@ snapshots:
+     dependencies:
+       ms: 2.0.0
+ 
++  debug@4.4.3:
++    dependencies:
++      ms: 2.1.3
++
+   debug@4.4.3(supports-color@10.2.2):
+     dependencies:
+       ms: 2.1.3
+@@ -27448,7 +27259,7 @@ snapshots:
+       ajv: 6.12.6
+       chalk: 4.1.2
+       cross-spawn: 7.0.6
+-      debug: 4.4.3(supports-color@10.2.2)
++      debug: 4.4.3
+       escape-string-regexp: 4.0.0
+       eslint-scope: 8.4.0
+       eslint-visitor-keys: 4.2.1
+@@ -27613,7 +27424,7 @@ snapshots:
+       content-type: 1.0.5
+       cookie: 0.7.2
+       cookie-signature: 1.2.2
+-      debug: 4.4.3(supports-color@10.2.2)
++      debug: 4.4.3
+       depd: 2.0.0
+       encodeurl: 2.0.0
+       escape-html: 1.0.3
+@@ -27754,7 +27565,7 @@ snapshots:
+ 
+   finalhandler@2.1.1:
+     dependencies:
+-      debug: 4.4.3(supports-color@10.2.2)
++      debug: 4.4.3
+       encodeurl: 2.0.0
+       escape-html: 1.0.3
+       on-finished: 2.4.1
+@@ -28387,7 +28198,8 @@ snapshots:
+     dependencies:
+       safer-buffer: 2.1.2
+ 
+-  idb-keyval@6.3.0: {}
++  idb-keyval@6.3.0:
++    optional: true
+ 
+   ignore@4.0.6: {}
+ 
+@@ -28473,7 +28285,7 @@ snapshots:
+     dependencies:
+       '@ioredis/commands': 1.5.1
+       cluster-key-slot: 1.1.2
+-      debug: 4.4.3(supports-color@10.2.2)
++      debug: 4.4.3
+       denque: 2.1.0
+       lodash.defaults: 4.2.0
+       lodash.isarguments: 3.1.0
+@@ -28559,8 +28371,6 @@ snapshots:
+     dependencies:
+       call-bound: 1.0.4
+ 
+-  is-electron@2.2.2: {}
+-
+   is-extendable@0.1.1: {}
+ 
+   is-extglob@2.1.1: {}
+@@ -28664,8 +28474,6 @@ snapshots:
+ 
+   is-unsafe@2.0.2: {}
+ 
+-  is-url@1.2.4: {}
+-
+   is-valid-domain@0.1.6:
+     dependencies:
+       punycode: 2.3.1
+@@ -28713,7 +28521,7 @@ snapshots:
+   istanbul-lib-source-maps@5.0.6:
+     dependencies:
+       '@jridgewell/trace-mapping': 0.3.31
+-      debug: 4.4.3(supports-color@10.2.2)
++      debug: 4.4.3
+       istanbul-lib-coverage: 3.2.2
+     transitivePeerDependencies:
+       - supports-color
+@@ -28817,7 +28625,7 @@ snapshots:
+       saxes: 6.0.0
+       symbol-tree: 3.2.4
+       tough-cookie: 6.0.1
+-      undici: 7.24.8
++      undici: 7.29.1
+       w3c-xmlserializer: 5.0.0
+       webidl-conversions: 8.0.1
+       whatwg-mimetype: 5.0.0
+@@ -30282,8 +30090,6 @@ snapshots:
+ 
+   openapi-types@12.1.3: {}
+ 
+-  opencollective-postinstall@2.0.3: {}
+-
+   option@0.2.4: {}
+ 
+   optionator@0.9.4:
+@@ -30539,21 +30345,10 @@ snapshots:
+ 
+   pathval@2.0.1: {}
+ 
+-  pdf-lib@1.17.1:
+-    dependencies:
+-      '@pdf-lib/standard-fonts': 1.0.0
+-      '@pdf-lib/upng': 1.0.1
+-      pako: 1.0.11
+-      tslib: 1.14.1
+-
+   pdf-parse@1.1.4:
+     dependencies:
+       node-ensure: 0.0.0
+ 
+-  pdfjs-dist@4.10.38:
+-    optionalDependencies:
+-      '@napi-rs/canvas': 0.1.65
+-
+   perfect-debounce@2.1.0: {}
+ 
+   performance-now@2.1.0:
+@@ -31141,7 +30936,8 @@ snapshots:
+ 
+   regenerate@1.4.2: {}
+ 
+-  regenerator-runtime@0.13.11: {}
++  regenerator-runtime@0.13.11:
++    optional: true
+ 
+   regex-recursion@5.1.1:
+     dependencies:
+@@ -31294,7 +31090,7 @@ snapshots:
+ 
+   require-in-the-middle@8.0.1:
+     dependencies:
+-      debug: 4.4.3(supports-color@10.2.2)
++      debug: 4.4.3
+       module-details-from-path: 1.0.4
+     transitivePeerDependencies:
+       - supports-color
+@@ -31430,7 +31226,7 @@ snapshots:
+ 
+   router@2.2.0:
+     dependencies:
+-      debug: 4.4.3(supports-color@10.2.2)
++      debug: 4.4.3
+       depd: 2.0.0
+       is-promise: 4.0.0
+       parseurl: 1.3.3
+@@ -31637,7 +31433,7 @@ snapshots:
+ 
+   send@1.2.1:
+     dependencies:
+-      debug: 4.4.3(supports-color@10.2.2)
++      debug: 4.4.3
+       encodeurl: 2.0.0
+       escape-html: 1.0.3
+       etag: 1.8.1
+@@ -32491,23 +32287,6 @@ snapshots:
+       minizlib: 3.1.0
+       yallist: 5.0.0
+ 
+-  tesseract.js-core@5.1.1: {}
+-
+-  tesseract.js@5.1.1(encoding@0.1.13):
+-    dependencies:
+-      bmp-js: 0.1.0
+-      idb-keyval: 6.3.0
+-      is-electron: 2.2.2
+-      is-url: 1.2.4
+-      node-fetch: 2.7.0(encoding@0.1.13)
+-      opencollective-postinstall: 2.0.3
+-      regenerator-runtime: 0.13.11
+-      tesseract.js-core: 5.1.1
+-      wasm-feature-detect: 1.9.0
+-      zlibjs: 0.3.1
+-    transitivePeerDependencies:
+-      - encoding
+-
+   test-exclude@6.0.0:
+     dependencies:
+       '@istanbuljs/schema': 0.1.3
+@@ -32592,18 +32371,12 @@ snapshots:
+ 
+   tldts-core@6.1.86: {}
+ 
+-  tldts-core@7.0.27: {}
+-
+   tldts-core@7.4.19: {}
+ 
+   tldts@6.1.86:
+     dependencies:
+       tldts-core: 6.1.86
+ 
+-  tldts@7.0.27:
+-    dependencies:
+-      tldts-core: 7.0.27
+-
+   tldts@7.4.19:
+     dependencies:
+       tldts-core: 7.4.19
+@@ -32628,7 +32401,7 @@ snapshots:
+ 
+   tough-cookie@6.0.1:
+     dependencies:
+-      tldts: 7.0.27
++      tldts: 7.4.19
+ 
+   tr46@0.0.3: {}
+ 
+@@ -32703,7 +32476,7 @@ snapshots:
+ 
+   tsx@4.21.0:
+     dependencies:
+-      esbuild: 0.27.2
++      esbuild: 0.27.3
+       get-tsconfig: 4.13.0
+     optionalDependencies:
+       fsevents: 2.3.3
+@@ -33023,7 +32796,7 @@ snapshots:
+     dependencies:
+       '@jridgewell/remapping': 2.3.5
+       acorn: 8.17.0
+-      picomatch: 4.0.5
++      picomatch: 4.0.7
+       webpack-virtual-modules: 0.6.2
+ 
+   unsplash-js@7.0.20: {}
+@@ -33143,7 +32916,7 @@ snapshots:
+   vite-node@1.6.1(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1):
+     dependencies:
+       cac: 6.7.14
+-      debug: 4.4.3(supports-color@10.2.2)
++      debug: 4.4.3
+       pathe: 1.1.2
+       picocolors: 1.1.1
+       vite: 5.4.21(@types/node@24.10.4)(lightningcss@1.32.0)(sass@1.97.1)
+@@ -33323,7 +33096,7 @@ snapshots:
+       '@vitest/utils': 1.6.1
+       acorn-walk: 8.3.4
+       chai: 4.5.0
+-      debug: 4.4.3(supports-color@10.2.2)
++      debug: 4.4.3
+       execa: 8.0.1
+       local-pkg: 0.5.1
+       magic-string: 0.30.21
+@@ -33569,8 +33342,6 @@ snapshots:
+     transitivePeerDependencies:
+       - debug
+ 
+-  wasm-feature-detect@1.9.0: {}
+-
+   weakmap-polyfill@2.0.4: {}
+ 
+   web-namespaces@2.0.1: {}
+@@ -33927,8 +33698,6 @@ snapshots:
+ 
+   zimmerframe@1.1.4: {}
+ 
+-  zlibjs@0.3.1: {}
+-
+   zod-openapi@5.4.5(zod@4.2.1):
+     dependencies:
+       zod: 4.2.1
+-- 
+2.43.0
+

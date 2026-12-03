@@ -1,0 +1,1209 @@
+From 28eeb4f99744962fa03c9ca4477e60217a6763ea Mon Sep 17 00:00:00 2001
+From: Scrybe Solutions <dev@scrybesolutions.com>
+Date: Sun, 8 Nov 2026 20:56:30 -0800
+Subject: [PATCH] Scrybe: coaching (assignments, session log) and grant exports
+
+- Admins assign a coach (tutor) to each participant; coaches see only theirs
+- Participant view for staff: courses, credit steps, goals, letters, sessions;
+  credit and goal detail follows the participant's privacy choice
+- Session log: date, type, minutes, what you supported them with (platform
+  topics), summary, next step, follow-up date; visible to the participant
+- Participants see 'Your coach' with sessions and next follow-up on My Goals
+- Impact: Grant reports with a date range: summary, one row per participant
+  (codes, not names), and session log CSVs; credit/goal numbers only for
+  participants who agreed to be counted
+- Privacy wording now covers goals; loosened id check for seeded accounts
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KvbYiLx83QyswKKtxCWAHs
+---
+ apps/api/src/routes/scrybe/coaching.ts        | 486 ++++++++++++++++++
+ apps/api/src/routes/scrybe/disputes.ts        |   3 +
+ apps/api/src/routes/scrybe/goals.ts           |   6 +-
+ apps/api/src/routes/scrybe/index.ts           |   3 +
+ .../src/lib/features/scrybe/coaching.svelte   | 398 ++++++++++++++
+ .../lib/features/scrybe/credit-tracker.svelte |   6 +-
+ .../src/lib/features/scrybe/impact.svelte     |  51 ++
+ .../src/lib/features/scrybe/my-goals.svelte   |  47 +-
+ .../features/ui/navigation/org-navigation.ts  |   7 +
+ .../(app)/org/[slug]/coaching/+page.svelte    |  22 +
+ 10 files changed, 1024 insertions(+), 5 deletions(-)
+ create mode 100644 apps/api/src/routes/scrybe/coaching.ts
+ create mode 100644 apps/dashboard/src/lib/features/scrybe/coaching.svelte
+ create mode 100644 apps/dashboard/src/routes/(app)/org/[slug]/coaching/+page.svelte
+
+diff --git a/apps/api/src/routes/scrybe/coaching.ts b/apps/api/src/routes/scrybe/coaching.ts
+new file mode 100644
+index 0000000..a8149fe
+--- /dev/null
++++ b/apps/api/src/routes/scrybe/coaching.ts
+@@ -0,0 +1,486 @@
++/**
++ * Scrybe Coaching + grant exports.
++ *
++ * Who sees what:
++ *  - Admins (role 1) see every participant in their organization. Tutors/coaches (role 2) see only participants
++ *    assigned to them.
++ *  - Credit milestones and goals follow each participant's privacy choice (scrybe_credit_consent):
++ *    none -> hidden, progress -> steps and percentages without dollar amounts or scores, full -> everything.
++ *  - Encounters (coaching sessions) are written by staff and are visible to the participant they are about.
++ *  - Exports are de-identified (participant codes, no names, no session summaries). Credit and goal numbers in
++ *    exports include only participants who opted in to program totals.
++ *
++ *  GET    /scrybe/coaching/caseload                 Staff: participants you can see, with a summary
++ *  GET    /scrybe/coaching/staff                    Admin: coaches available for assignment
++ *  PUT    /scrybe/coaching/assignments              Admin: assign (or clear) a participant's coach
++ *  GET    /scrybe/coaching/participants/:pid        Staff: one participant's dashboard
++ *  POST   /scrybe/coaching/encounters               Staff: log a session
++ *  DELETE /scrybe/coaching/encounters/:eid          Staff: remove a session you logged (admins: any)
++ *  GET    /scrybe/coaching/mine                     Participant: your coach and your sessions
++ *  GET    /scrybe/coaching/export/:kind.csv         Admin: summary | participants | encounters (?from=&to=)
++ */
++import { z } from 'zod';
++import { sql } from 'drizzle-orm';
++import { zValidator } from '@hono/zod-validator';
++import { db } from '@cio/db/drizzle';
++import { piiInText } from '@cio/utils/scrybe';
++import { Hono } from '@api/utils/hono';
++import { authMiddleware } from '@api/middlewares/auth';
++import { orgMemberMiddleware } from '@api/middlewares/org-member';
++import { orgAdminMiddleware } from '@api/middlewares/org-admin';
++import { ensureGoalTables } from './goals';
++import { ensureDisputeTables } from './disputes';
++
++const rows = <T>(r: unknown) => ((r as { rows?: T[] }).rows ?? (r as T[])) as T[];
++
++export const ENCOUNTER_TYPES = [
++  '1:1 in person',
++  '1:1 phone or video',
++  'Text or email',
++  'Workshop or group',
++  'Referral'
++] as const;
++export const SUPPORT_TOPICS = [
++  'Pulling credit reports',
++  'Reading a credit report',
++  'Dispute letter',
++  'Identity theft steps',
++  'Secured card or credit builder',
++  'Loan or debt payoff plan',
++  'Budgeting',
++  'Setting goals',
++  'Course or workshop help',
++  'Using the platform',
++  'Referral to legal aid or counseling'
++] as const;
++
++let ready: Promise<void> | null = null;
++function ensureTables() {
++  ready ??= (async () => {
++    await db.execute(sql`
++      create table if not exists scrybe_coach_assignment (
++        organization_id uuid not null,
++        participant_id uuid not null,
++        coach_id uuid not null,
++        assigned_at timestamptz not null default now(),
++        primary key (organization_id, participant_id)
++      )`);
++    await db.execute(sql`
++      create table if not exists scrybe_encounter (
++        id uuid primary key default gen_random_uuid(),
++        organization_id uuid not null,
++        participant_id uuid not null,
++        coach_id uuid not null,
++        met_on date not null,
++        kind text not null,
++        minutes int not null default 30 check (minutes between 1 and 600),
++        topics text[] not null default '{}',
++        summary text,
++        next_step text,
++        follow_up_on date,
++        created_at timestamptz not null default now()
++      )`);
++    // Created elsewhere on first use; make sure they exist for the joins below.
++    await db.execute(sql`
++      create table if not exists scrybe_credit_consent (
++        organization_id uuid not null, profile_id uuid not null,
++        share text not null default 'none' check (share in ('none','progress','full')),
++        in_totals boolean not null default false, updated_at timestamptz not null default now(),
++        primary key (organization_id, profile_id))`);
++    await db.execute(sql`
++      create table if not exists scrybe_credit_milestone (
++        id uuid primary key default gen_random_uuid(), organization_id uuid not null, profile_id uuid not null,
++        kind text not null, score int, note text, recorded_on date not null default current_date,
++        created_at timestamptz not null default now())`);
++    await ensureGoalTables();
++    await ensureDisputeTables();
++  })();
++  return ready;
++}
++
++const valid = <T extends z.ZodTypeAny>(schema: T) =>
++  zValidator('json', schema, (r, c) => {
++    if (!r.success) return c.json({ success: false, error: r.error.issues[0]?.message ?? 'Check the form' }, 400);
++  });
++const text = (max: number) =>
++  z
++    .string()
++    .trim()
++    .max(max)
++    .refine((v) => !piiInText(v).length, 'Leave out account numbers, SSNs, phone numbers and emails');
++const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
++// Plain 36-character id check (seeded ids are not always RFC version-4)
++const uuid = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, 'Invalid id');
++
++const ctx = (c: { get: (k: never) => unknown; req: { header: (k: string) => string | undefined } }) => {
++  const orgId = c.req.header('cio-org-id')!;
++  const userId = (c.get('user' as never) as { id: string }).id;
++  const roles = (c.get('orgRoles' as never) as Record<string, number> | undefined) ?? {};
++  const role = roles[orgId];
++  return { orgId, userId, isAdmin: role === 1, isStaff: role === 1 || role === 2 };
++};
++
++/** Participants this staff member may see. */
++const visibleTo = (orgId: string, userId: string, isAdmin: boolean) =>
++  isAdmin
++    ? sql`select m.profile_id from organizationmember m where m.organization_id = ${orgId} and m.role_id = 3`
++    : sql`select participant_id from scrybe_coach_assignment where organization_id = ${orgId} and coach_id = ${userId}`;
++
++async function canSee(orgId: string, userId: string, isAdmin: boolean, pid: string) {
++  const [r] = rows<{ ok: boolean }>(
++    await db.execute(
++      sql`select exists(${visibleTo(orgId, userId, isAdmin)} and ${
++        isAdmin ? sql`m.profile_id` : sql`participant_id`
++      } = ${pid}) as ok`
++    )
++  );
++  return !!r?.ok;
++}
++
++// De-identified participant code: stable per org, not reversible to a name.
++const code = (orgId: string) => sql`'P-' || upper(substr(md5(${orgId}::text || p.id::text), 1, 6))`;
++
++function csv(rowsIn: (string | number | null | undefined)[][]) {
++  const cell = (v: unknown) => {
++    let t = v == null ? '' : String(v);
++    if (typeof v === 'string' && /^[=+\-@\t\r]/.test(t)) t = `'${t}`;
++    return `"${t.replace(/"/g, '""')}"`;
++  };
++  return rowsIn.map((r) => r.map(cell).join(',')).join('\r\n') + '\r\n';
++}
++
++const ZEncounter = z.object({
++  participantId: uuid,
++  metOn: day,
++  kind: z.enum(ENCOUNTER_TYPES),
++  minutes: z.number().int().min(1).max(600),
++  topics: z.array(z.enum(SUPPORT_TOPICS)).max(SUPPORT_TOPICS.length).default([]),
++  summary: text(1000).optional(),
++  nextStep: text(300).optional(),
++  followUpOn: day.optional()
++});
++
++export const coachingRouter = new Hono()
++  .get('/coaching/caseload', authMiddleware, orgMemberMiddleware, async (c) => {
++    await ensureTables();
++    const { orgId, userId, isAdmin, isStaff } = ctx(c);
++    if (!isStaff) return c.json({ success: false, error: 'Staff only' }, 403);
++    const list = rows(
++      await db.execute(sql`
++        select p.id, coalesce(nullif(p.fullname,''), p.username) as name,
++          coalesce(cs.share, 'none') as share,
++          a.coach_id as "coachId", coalesce(nullif(cp.fullname,''), cp.username) as "coachName",
++          (select count(*) from scrybe_encounter e where e.organization_id = ${orgId} and e.participant_id = p.id)::int as encounters,
++          (select max(met_on) from scrybe_encounter e where e.organization_id = ${orgId} and e.participant_id = p.id) as "lastMet",
++          (select min(follow_up_on) from scrybe_encounter e where e.organization_id = ${orgId} and e.participant_id = p.id
++             and follow_up_on >= current_date) as "nextFollowUp",
++          case when coalesce(cs.share,'none') = 'none' then null else
++            (select count(distinct kind) from scrybe_credit_milestone m where m.organization_id = ${orgId} and m.profile_id = p.id)::int end as steps,
++          case when coalesce(cs.share,'none') = 'none' then null else
++            (select count(*) from scrybe_goal g where g.organization_id = ${orgId} and g.profile_id = p.id and g.status <> 'archived')::int end as goals
++        from profile p
++        left join scrybe_credit_consent cs on cs.organization_id = ${orgId} and cs.profile_id = p.id
++        left join scrybe_coach_assignment a on a.organization_id = ${orgId} and a.participant_id = p.id
++        left join profile cp on cp.id = a.coach_id
++        where p.id in (${visibleTo(orgId, userId, isAdmin)})
++        order by name`)
++    );
++    return c.json({
++      success: true,
++      data: { isAdmin, types: ENCOUNTER_TYPES, topics: SUPPORT_TOPICS, participants: list }
++    });
++  })
++  .get('/coaching/staff', authMiddleware, orgAdminMiddleware, async (c) => {
++    const orgId = c.req.header('cio-org-id')!;
++    const list = rows(
++      await db.execute(sql`
++        select p.id, coalesce(nullif(p.fullname,''), p.username) as name, m.role_id as "roleId"
++        from organizationmember m join profile p on p.id = m.profile_id
++        where m.organization_id = ${orgId} and m.role_id in (1,2) order by name`)
++    );
++    return c.json({ success: true, data: list });
++  })
++  .put(
++    '/coaching/assignments',
++    authMiddleware,
++    orgAdminMiddleware,
++    valid(z.object({ participantId: uuid, coachId: uuid.nullable() })),
++    async (c) => {
++      await ensureTables();
++      const orgId = c.req.header('cio-org-id')!;
++      const b = c.req.valid('json');
++      if (!b.coachId) {
++        await db.execute(
++          sql`delete from scrybe_coach_assignment where organization_id = ${orgId} and participant_id = ${b.participantId}`
++        );
++        return c.json({ success: true, data: null });
++      }
++      const [ok] = rows<{ p: boolean; s: boolean }>(
++        await db.execute(sql`
++          select exists(select 1 from organizationmember where organization_id = ${orgId} and profile_id = ${b.participantId} and role_id = 3) as p,
++                 exists(select 1 from organizationmember where organization_id = ${orgId} and profile_id = ${b.coachId} and role_id in (1,2)) as s`)
++      );
++      if (!ok?.p || !ok?.s)
++        return c.json({ success: false, error: 'Pick a participant and a coach from this organization' }, 400);
++      await db.execute(sql`
++        insert into scrybe_coach_assignment (organization_id, participant_id, coach_id) values (${orgId}, ${b.participantId}, ${b.coachId})
++        on conflict (organization_id, participant_id) do update set coach_id = excluded.coach_id, assigned_at = now()`);
++      return c.json({ success: true, data: null });
++    }
++  )
++  .get('/coaching/participants/:pid', authMiddleware, orgMemberMiddleware, async (c) => {
++    await ensureTables();
++    const { orgId, userId, isAdmin, isStaff } = ctx(c);
++    const pid = c.req.param('pid')!;
++    if (!isStaff || !uuid.safeParse(pid).success || !(await canSee(orgId, userId, isAdmin, pid)))
++      return c.json({ success: false, error: 'Not found' }, 404);
++    const [person] = rows<{ name: string; share: string }>(
++      await db.execute(sql`
++        select coalesce(nullif(p.fullname,''), p.username) as name, coalesce(cs.share,'none') as share
++        from profile p left join scrybe_credit_consent cs on cs.organization_id = ${orgId} and cs.profile_id = p.id
++        where p.id = ${pid}`)
++    );
++    const share = person?.share ?? 'none';
++    const full = share === 'full';
++    const shared = share !== 'none';
++    const milestones = shared
++      ? rows(
++          await db.execute(sql`
++            select kind, recorded_on as "recordedOn", ${full ? sql`score, note` : sql`null::int as score, null::text as note`}
++            from scrybe_credit_milestone where organization_id = ${orgId} and profile_id = ${pid}
++            order by recorded_on desc limit 200`)
++        )
++      : [];
++    const goals = shared
++      ? rows(
++          await db.execute(sql`
++            select g.id, g.kind, g.title, g.status, g.start_date as "startDate", g.target_months as "targetMonths", g.cadence,
++              ${full ? sql`g.amount::float` : sql`null::float`} as amount,
++              ${full ? sql`g.monthly_payment::float` : sql`null::float`} as "monthlyPayment",
++              case when g.amount > 0 then least(100, round(100 * coalesce((select sum(amount) from scrybe_goal_checkin k where k.goal_id = g.id),0) / g.amount))::int end as "pctPaid",
++              (select count(*) from scrybe_goal_checkin k where k.goal_id = g.id and k.on_time)::int as "onTime",
++              (select count(*) from scrybe_goal_checkin k where k.goal_id = g.id)::int as checkins,
++              (select count(*) from scrybe_goal_subgoal s where s.goal_id = g.id)::int as subgoals,
++              (select count(*) from scrybe_goal_subgoal s where s.goal_id = g.id and s.done_at is not null)::int as "subgoalsDone"
++            from scrybe_goal g where g.organization_id = ${orgId} and g.profile_id = ${pid} and g.status <> 'archived'
++            order by g.created_at desc`)
++        )
++      : [];
++    const [activity] = rows<Record<string, number>>(
++      await db.execute(sql`
++        select
++          (select count(*) from groupmember gm join course c on c.group_id = gm.group_id join "group" g on g.id = c.group_id
++             where g.organization_id = ${orgId} and gm.profile_id = ${pid} and gm.role_id = 3)::int as courses,
++          (select count(*) from groupmember gm join course c on c.group_id = gm.group_id join "group" g on g.id = c.group_id
++             where g.organization_id = ${orgId} and gm.profile_id = ${pid} and gm.role_id = 3 and gm.completed_at is not null)::int as completed,
++          ${shared ? sql`(select count(*) from scrybe_dispute where organization_id = ${orgId} and profile_id = ${pid})::int` : sql`null::int`} as letters`)
++    );
++    const encounters = rows(
++      await db.execute(sql`
++        select e.id, e.met_on as "metOn", e.kind, e.minutes, e.topics, e.summary, e.next_step as "nextStep",
++               e.follow_up_on as "followUpOn", e.coach_id as "coachId", coalesce(nullif(cp.fullname,''), cp.username) as "coachName"
++        from scrybe_encounter e join profile cp on cp.id = e.coach_id
++        where e.organization_id = ${orgId} and e.participant_id = ${pid}
++        order by e.met_on desc, e.created_at desc`)
++    );
++    return c.json({
++      success: true,
++      data: { id: pid, name: person?.name, share, milestones, goals, activity, encounters, me: userId, isAdmin }
++    });
++  })
++  .post('/coaching/encounters', authMiddleware, orgMemberMiddleware, valid(ZEncounter), async (c) => {
++    await ensureTables();
++    const { orgId, userId, isAdmin, isStaff } = ctx(c);
++    const b = c.req.valid('json');
++    if (!isStaff || !(await canSee(orgId, userId, isAdmin, b.participantId)))
++      return c.json({ success: false, error: 'You can only log sessions for your participants' }, 403);
++    const topics = `{${b.topics.map((t) => `"${t}"`).join(',')}}`;
++    await db.execute(sql`
++      insert into scrybe_encounter (organization_id, participant_id, coach_id, met_on, kind, minutes, topics, summary, next_step, follow_up_on)
++      values (${orgId}, ${b.participantId}, ${userId}, ${b.metOn}, ${b.kind}, ${b.minutes}, ${topics}::text[],
++              ${b.summary || null}, ${b.nextStep || null}, ${b.followUpOn ?? null})`);
++    return c.json({ success: true, data: null }, 201);
++  })
++  .delete('/coaching/encounters/:eid', authMiddleware, orgMemberMiddleware, async (c) => {
++    await ensureTables();
++    const { orgId, userId, isAdmin, isStaff } = ctx(c);
++    const eid = c.req.param('eid');
++    if (!isStaff || !uuid.safeParse(eid).success) return c.json({ success: false, error: 'Not found' }, 404);
++    await db.execute(sql`
++      delete from scrybe_encounter where id = ${eid} and organization_id = ${orgId}
++        ${isAdmin ? sql`` : sql`and coach_id = ${userId}`}`);
++    return c.json({ success: true, data: null });
++  })
++  .get('/coaching/mine', authMiddleware, orgMemberMiddleware, async (c) => {
++    await ensureTables();
++    const { orgId, userId } = ctx(c);
++    const [coach] = rows(
++      await db.execute(sql`
++        select coalesce(nullif(p.fullname,''), p.username) as name from scrybe_coach_assignment a join profile p on p.id = a.coach_id
++        where a.organization_id = ${orgId} and a.participant_id = ${userId}`)
++    );
++    const sessions = rows(
++      await db.execute(sql`
++        select e.met_on as "metOn", e.kind, e.minutes, e.topics, e.summary, e.next_step as "nextStep", e.follow_up_on as "followUpOn",
++               coalesce(nullif(cp.fullname,''), cp.username) as "coachName"
++        from scrybe_encounter e join profile cp on cp.id = e.coach_id
++        where e.organization_id = ${orgId} and e.participant_id = ${userId} order by e.met_on desc limit 50`)
++    );
++    return c.json({ success: true, data: { coach: coach ?? null, sessions } });
++  })
++  .get('/coaching/export/:file', authMiddleware, orgAdminMiddleware, async (c) => {
++    await ensureTables();
++    const orgId = c.req.header('cio-org-id')!;
++    const file = c.req.param('file');
++    const from = day.safeParse(c.req.query('from')).success ? c.req.query('from')! : '2000-01-01';
++    const to = day.safeParse(c.req.query('to')).success ? c.req.query('to')! : '2999-12-31';
++    const students = sql`select m.profile_id from organizationmember m where m.organization_id = ${orgId} and m.role_id = 3`;
++    const counted = sql`select profile_id from scrybe_credit_consent where organization_id = ${orgId} and in_totals`;
++    let body = '';
++
++    if (file === 'encounters.csv') {
++      const list = rows<Record<string, unknown>>(
++        await db.execute(sql`
++          select e.met_on, ${code(orgId)} as code, coalesce(nullif(cp.fullname,''), cp.username) as coach, e.kind, e.minutes,
++                 array_to_string(e.topics, '; ') as topics, e.follow_up_on
++          from scrybe_encounter e join profile p on p.id = e.participant_id join profile cp on cp.id = e.coach_id
++          where e.organization_id = ${orgId} and e.met_on between ${from} and ${to} order by e.met_on`)
++      );
++      body = csv([
++        ['Date', 'Participant code', 'Coach', 'Type', 'Minutes', 'Supported with', 'Follow-up date'],
++        ...list.map((r) => [
++          String(r.met_on).slice(0, 10),
++          r.code as string,
++          r.coach as string,
++          r.kind as string,
++          r.minutes as number,
++          r.topics as string,
++          r.follow_up_on ? String(r.follow_up_on).slice(0, 10) : ''
++        ])
++      ]);
++    } else if (file === 'participants.csv') {
++      const list = rows<Record<string, unknown>>(
++        await db.execute(sql`
++          select ${code(orgId)} as code, p.id in (${counted}) as counted,
++            (a.coach_id is not null) as coached,
++            (select count(*) from scrybe_encounter e where e.organization_id = ${orgId} and e.participant_id = p.id and e.met_on between ${from} and ${to})::int as sessions,
++            (select coalesce(sum(minutes),0) from scrybe_encounter e where e.organization_id = ${orgId} and e.participant_id = p.id and e.met_on between ${from} and ${to})::int as minutes,
++            (select count(*) from groupmember gm join course c on c.group_id = gm.group_id join "group" g on g.id = c.group_id
++               where g.organization_id = ${orgId} and gm.profile_id = p.id and gm.role_id = 3 and gm.completed_at::date between ${from} and ${to})::int as completed,
++            (select count(distinct kind) from scrybe_credit_milestone m where m.organization_id = ${orgId} and m.profile_id = p.id and m.recorded_on <= ${to})::int as steps,
++            (select score from scrybe_credit_milestone m where m.organization_id = ${orgId} and m.profile_id = p.id and m.score is not null order by recorded_on asc limit 1) as first_score,
++            (select score from scrybe_credit_milestone m where m.organization_id = ${orgId} and m.profile_id = p.id and m.score is not null and m.recorded_on <= ${to} order by recorded_on desc limit 1) as last_score,
++            (select count(*) from scrybe_goal g where g.organization_id = ${orgId} and g.profile_id = p.id)::int as goals,
++            (select count(*) from scrybe_goal g where g.organization_id = ${orgId} and g.profile_id = p.id and g.status = 'done')::int as goals_done,
++            (select count(*) from scrybe_dispute d where d.organization_id = ${orgId} and d.profile_id = p.id and d.created_at::date between ${from} and ${to})::int as letters
++          from profile p left join scrybe_coach_assignment a on a.organization_id = ${orgId} and a.participant_id = p.id
++          where p.id in (${students}) order by code`)
++      );
++      const hidden = 'not shared';
++      body = csv([
++        [
++          'Participant code',
++          'Has a coach',
++          'Coaching sessions',
++          'Coaching minutes',
++          'Courses completed',
++          'Credit steps done (of 5)',
++          'First score',
++          'Latest score',
++          'Score change',
++          'Goals set',
++          'Goals completed',
++          'Dispute letters'
++        ],
++        ...list.map((r) => {
++          const ok = r.counted as boolean;
++          const f = r.first_score as number | null;
++          const l = r.last_score as number | null;
++          return [
++            r.code as string,
++            r.coached ? 'Yes' : 'No',
++            r.sessions as number,
++            r.minutes as number,
++            r.completed as number,
++            ok ? (r.steps as number) : hidden,
++            ok ? (f ?? '') : hidden,
++            ok ? (l ?? '') : hidden,
++            ok ? (f != null && l != null ? l - f : '') : hidden,
++            ok ? (r.goals as number) : hidden,
++            ok ? (r.goals_done as number) : hidden,
++            ok ? (r.letters as number) : hidden
++          ];
++        })
++      ]);
++    } else if (file === 'summary.csv') {
++      const [t] = rows<Record<string, number>>(
++        await db.execute(sql`
++          select
++            (select count(*) from (${students}) s)::int as participants,
++            (select count(distinct participant_id) from scrybe_encounter where organization_id = ${orgId} and met_on between ${from} and ${to})::int as coached,
++            (select count(*) from scrybe_encounter where organization_id = ${orgId} and met_on between ${from} and ${to})::int as sessions,
++            (select coalesce(round(sum(minutes)/60.0,1),0) from scrybe_encounter where organization_id = ${orgId} and met_on between ${from} and ${to})::float as hours,
++            (select count(*) from groupmember gm join course c on c.group_id = gm.group_id join "group" g on g.id = c.group_id
++               where g.organization_id = ${orgId} and gm.role_id = 3 and gm.completed_at::date between ${from} and ${to})::int as completions,
++            (select count(*) from (${counted}) x)::int as counted,
++            (select count(*) from scrybe_credit_milestone where organization_id = ${orgId} and profile_id in (${counted}) and recorded_on between ${from} and ${to})::int as milestones,
++            (select count(*) from scrybe_dispute where organization_id = ${orgId} and profile_id in (${counted}) and created_at::date between ${from} and ${to})::int as letters,
++            (select count(*) from scrybe_goal where organization_id = ${orgId} and profile_id in (${counted}) and created_at::date between ${from} and ${to})::int as goals,
++            (select count(*) from scrybe_goal where organization_id = ${orgId} and profile_id in (${counted}) and completed_at::date between ${from} and ${to})::int as goals_done`)
++      );
++      const [sc] = rows<Record<string, number>>(
++        await db.execute(sql`
++          with s as (
++            select profile_id,
++              (array_agg(score order by recorded_on asc) filter (where score is not null))[1] as f,
++              (array_agg(score order by recorded_on desc) filter (where score is not null and recorded_on <= ${to}))[1] as l
++            from scrybe_credit_milestone where organization_id = ${orgId} and profile_id in (${counted}) group by profile_id)
++          select count(*) filter (where l > f)::int as improved, coalesce(round(avg(l - f)),0)::int as avg
++          from s where f is not null and l is not null`)
++      );
++      const byType = rows<{ kind: string; n: number; h: number }>(
++        await db.execute(sql`
++          select kind, count(*)::int as n, round(sum(minutes)/60.0,1)::float as h from scrybe_encounter
++          where organization_id = ${orgId} and met_on between ${from} and ${to} group by kind order by n desc`)
++      );
++      const byTopic = rows<{ topic: string; n: number }>(
++        await db.execute(sql`
++          select t as topic, count(*)::int as n from scrybe_encounter, unnest(topics) t
++          where organization_id = ${orgId} and met_on between ${from} and ${to} group by t order by n desc`)
++      );
++      body = csv([
++        ['Scrybe Academy impact summary'],
++        ['Period', `${from === '2000-01-01' ? 'All time' : from} to ${to === '2999-12-31' ? 'today' : to}`],
++        [],
++        ['Measure', 'Value'],
++        ['Participants enrolled', t.participants],
++        ['Participants coached in period', t.coached],
++        ['Coaching sessions', t.sessions],
++        ['Coaching hours', t.hours],
++        ['Course completions', t.completions],
++        [],
++        ['Credit and goal outcomes (only participants who agreed to be counted)', ''],
++        ['Participants counted', t.counted],
++        ['Credit milestones logged', t.milestones],
++        ['Participants with a higher credit score', sc?.improved ?? 0],
++        ['Average score change', sc?.avg ?? 0],
++        ['Dispute letters made', t.letters],
++        ['Goals set', t.goals],
++        ['Goals completed', t.goals_done],
++        [],
++        ['Session type', 'Sessions', 'Hours'],
++        ...byType.map((r) => [r.kind, r.n, r.h]),
++        [],
++        ['Supported with', 'Sessions'],
++        ...byTopic.map((r) => [r.topic, r.n])
++      ]);
++    } else return c.json({ success: false, error: 'Unknown export' }, 404);
++
++    return new Response(body, {
++      headers: {
++        'content-type': 'text/csv; charset=utf-8',
++        'content-disposition': `attachment; filename="scrybe-${file.replace('.csv', '')}-${new Date().toISOString().slice(0, 10)}.csv"`,
++        'cache-control': 'private, no-store'
++      }
++    });
++  });
+diff --git a/apps/api/src/routes/scrybe/disputes.ts b/apps/api/src/routes/scrybe/disputes.ts
+index fc389b6..c5b8beb 100644
+--- a/apps/api/src/routes/scrybe/disputes.ts
++++ b/apps/api/src/routes/scrybe/disputes.ts
+@@ -21,6 +21,9 @@ import { orgMemberMiddleware } from '@api/middlewares/org-member';
+ const rows = <T>(r: unknown) => ((r as { rows?: T[] }).rows ?? (r as T[])) as T[];
+ 
+ let ready: Promise<void> | null = null;
++export function ensureDisputeTables() {
++  return ensureTables();
++}
+ function ensureTables() {
+   ready ??= (async () => {
+     await db.execute(sql`
+diff --git a/apps/api/src/routes/scrybe/goals.ts b/apps/api/src/routes/scrybe/goals.ts
+index 36afc44..6e2c7c0 100644
+--- a/apps/api/src/routes/scrybe/goals.ts
++++ b/apps/api/src/routes/scrybe/goals.ts
+@@ -26,6 +26,9 @@ import { orgMemberMiddleware } from '@api/middlewares/org-member';
+ const rows = <T>(r: unknown) => ((r as { rows?: T[] }).rows ?? (r as T[])) as T[];
+ 
+ let ready: Promise<void> | null = null;
++export function ensureGoalTables() {
++  return ensureTables();
++}
+ function ensureTables() {
+   ready ??= (async () => {
+     await db.execute(sql`
+@@ -126,7 +129,8 @@ async function ownGoal(id: string, orgId: string, userId: string) {
+   );
+   return g;
+ }
+-const uuid = z.string().uuid();
++// Plain 36-character id check (seeded ids are not always RFC version-4)
++const uuid = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, 'Invalid id');
+ 
+ export const goalsRouter = new Hono()
+   .get('/goals', authMiddleware, orgMemberMiddleware, async (c) => {
+diff --git a/apps/api/src/routes/scrybe/index.ts b/apps/api/src/routes/scrybe/index.ts
+index ec105ac..325846c 100644
+--- a/apps/api/src/routes/scrybe/index.ts
++++ b/apps/api/src/routes/scrybe/index.ts
+@@ -11,6 +11,7 @@
+  *  /scrybe/wix-sync               Admin: outgoing events to a Wix automation (see wix-sync.ts)
+  *  /scrybe/disputes                Dispute Helper letter records, no PII (see disputes.ts)
+  *  /scrybe/goals                   My Goals: personal goals, sub-goals, check-ins (see goals.ts)
++ *  /scrybe/coaching                Coach assignments, encounter log, grant exports (see coaching.ts)
+  *
+  * Data model for credit tracking follows the goal -> progress note -> report
+  * pattern from KoNote (MIT, github.com/LogicalOutcomes/konote).
+@@ -29,6 +30,7 @@ import { piiInText } from '@cio/utils/scrybe';
+ import { startWixSync, wixSyncRouter } from './wix-sync';
+ import { disputesRouter } from './disputes';
+ import { goalsRouter } from './goals';
++import { coachingRouter } from './coaching';
+ 
+ startWixSync();
+ 
+@@ -142,6 +144,7 @@ export const scrybeRouter = new Hono()
+   .route('/wix-sync', wixSyncRouter)
+   .route('/', disputesRouter)
+   .route('/', goalsRouter)
++  .route('/', coachingRouter)
+   .get('/directory', authMiddleware, orgMemberMiddleware, async (c) => {
+     await ensureTables();
+     const orgId = c.req.header('cio-org-id')!;
+diff --git a/apps/dashboard/src/lib/features/scrybe/coaching.svelte b/apps/dashboard/src/lib/features/scrybe/coaching.svelte
+new file mode 100644
+index 0000000..8a17a2a
+--- /dev/null
++++ b/apps/dashboard/src/lib/features/scrybe/coaching.svelte
+@@ -0,0 +1,398 @@
++<script lang="ts">
++  import * as Card from '@cio/ui/base/card';
++  import { Button } from '@cio/ui/base/button';
++  import { Input } from '@cio/ui/base/input';
++  import { currentOrg } from '$lib/utils/store/org';
++  import { scrybeApi } from './api';
++  import { KIND_LABEL, money, todayIso, type GoalKind } from './goals';
++
++  type Row = {
++    id: string;
++    name: string;
++    share: 'none' | 'progress' | 'full';
++    coachId: string | null;
++    coachName: string | null;
++    encounters: number;
++    lastMet: string | null;
++    nextFollowUp: string | null;
++    steps: number | null;
++    goals: number | null;
++  };
++  type Encounter = {
++    id: string;
++    metOn: string;
++    kind: string;
++    minutes: number;
++    topics: string[];
++    summary: string | null;
++    nextStep: string | null;
++    followUpOn: string | null;
++    coachId: string;
++    coachName: string;
++  };
++  type Detail = {
++    id: string;
++    name: string;
++    share: Row['share'];
++    milestones: { kind: string; recordedOn: string; score: number | null; note: string | null }[];
++    goals: {
++      id: string;
++      kind: GoalKind;
++      title: string;
++      status: string;
++      targetMonths: number;
++      amount: number | null;
++      pctPaid: number | null;
++      onTime: number;
++      checkins: number;
++      subgoals: number;
++      subgoalsDone: number;
++    }[];
++    activity: { courses: number; completed: number; letters: number | null };
++    encounters: Encounter[];
++    me: string;
++    isAdmin: boolean;
++  };
++
++  const field = 'w-full rounded-md border bg-transparent px-3 py-2 text-sm';
++  const primary = 'background:var(--primary);color:var(--primary-foreground)';
++  const SHARE_LABEL = { none: 'Private', progress: 'Progress only', full: 'Progress and scores' } as const;
++
++  let rows: Row[] = $state([]);
++  let types: string[] = $state([]);
++  let topics: string[] = $state([]);
++  let isAdmin = $state(false);
++  let staff: { id: string; name: string }[] = $state([]);
++  let selectedId = $state('');
++  let detail: Detail | null = $state(null);
++  let msg = $state('');
++  let filter = $state('');
++
++  async function load() {
++    const d = await scrybeApi<{ isAdmin: boolean; types: string[]; topics: string[]; participants: Row[] }>(
++      '/coaching/caseload'
++    );
++    rows = d.participants;
++    types = d.types;
++    topics = d.topics;
++    isAdmin = d.isAdmin;
++    if (isAdmin && !staff.length) staff = await scrybeApi('/coaching/staff');
++    if (!form.kind) form.kind = types[0];
++  }
++  async function open(id: string) {
++    selectedId = id;
++    detail = await scrybeApi<Detail>(`/coaching/participants/${id}`);
++  }
++  let loadedFor = '';
++  $effect(() => {
++    const id = $currentOrg?.id;
++    if (id && id !== loadedFor) {
++      loadedFor = id;
++      load().catch((e) => (msg = e.message));
++    }
++  });
++
++  async function assign(pid: string, coachId: string) {
++    msg = '';
++    try {
++      await scrybeApi('/coaching/assignments', {
++        method: 'PUT',
++        body: JSON.stringify({ participantId: pid, coachId: coachId || null })
++      });
++      await load();
++      msg = coachId ? 'Coach assigned.' : 'Coach removed.';
++    } catch (e) {
++      msg = (e as Error).message;
++    }
++  }
++
++  // Log a session
++  let form = $state({
++    metOn: todayIso(),
++    kind: '',
++    minutes: 30,
++    topics: [] as string[],
++    summary: '',
++    nextStep: '',
++    followUpOn: ''
++  });
++  let saving = $state(false);
++  let formMsg = $state('');
++  const toggleTopic = (t: string) =>
++    (form.topics = form.topics.includes(t) ? form.topics.filter((x) => x !== t) : [...form.topics, t]);
++  async function saveEncounter() {
++    if (!detail) return;
++    saving = true;
++    formMsg = '';
++    try {
++      await scrybeApi('/coaching/encounters', {
++        method: 'POST',
++        body: JSON.stringify({
++          participantId: detail.id,
++          metOn: form.metOn,
++          kind: form.kind,
++          minutes: Number(form.minutes),
++          topics: form.topics,
++          summary: form.summary || undefined,
++          nextStep: form.nextStep || undefined,
++          followUpOn: form.followUpOn || undefined
++        })
++      });
++      form = { ...form, topics: [], summary: '', nextStep: '', followUpOn: '' };
++      formMsg = 'Session logged.';
++      await Promise.all([open(detail.id), load()]);
++    } catch (e) {
++      formMsg = (e as Error).message;
++    } finally {
++      saving = false;
++    }
++  }
++  async function removeEncounter(id: string) {
++    if (!detail || !window.confirm('Remove this session from the record?')) return;
++    await scrybeApi(`/coaching/encounters/${id}`, { method: 'DELETE' });
++    await Promise.all([open(detail.id), load()]);
++  }
++
++  const shown = $derived(rows.filter((r) => r.name.toLowerCase().includes(filter.toLowerCase())));
++  const date = (s: string | null) => (s ? new Date(s.slice(0, 10) + 'T00:00:00').toLocaleDateString() : '-');
++  const shareStyle = (s: Row['share']) =>
++    s === 'none'
++      ? 'background:var(--muted);color:var(--muted-foreground)'
++      : 'background:color-mix(in oklab, var(--primary) 12%, transparent);color:var(--primary)';
++</script>
++
++<div class="space-y-6">
++  {#if msg}<p class="text-sm">{msg}</p>{/if}
++
++  <Card.Root>
++    <Card.Header>
++      <Card.Title>{isAdmin ? 'All participants' : 'Your participants'}</Card.Title>
++      <Card.Description>
++        {isAdmin
++          ? 'Assign a coach to each participant. Coaches only see the participants assigned to them.'
++          : 'Participants assigned to you. What you see of their credit and goals follows their privacy choice.'}
++      </Card.Description>
++    </Card.Header>
++    <Card.Content class="space-y-3">
++      <div class="max-w-xs"><Input placeholder="Search by name" bind:value={filter} /></div>
++      <div class="overflow-x-auto">
++        <table class="w-full min-w-[720px] text-sm">
++          <thead class="text-muted-foreground text-left text-xs">
++            <tr>
++              <th class="py-2">Participant</th><th>Coach</th><th>Sharing</th><th>Sessions</th><th>Last met</th><th
++                >Next follow-up</th
++              ><th></th>
++            </tr>
++          </thead>
++          <tbody>
++            {#each shown as r (r.id)}
++              <tr class="border-t" style={selectedId === r.id ? 'background:var(--muted)' : ''}>
++                <td class="py-2 font-medium">{r.name}</td>
++                <td>
++                  {#if isAdmin}
++                    <select
++                      class="rounded-md border bg-transparent px-2 py-1 text-sm"
++                      value={r.coachId ?? ''}
++                      onchange={(e) => assign(r.id, (e.currentTarget as HTMLSelectElement).value)}
++                    >
++                      <option value="">No coach</option>
++                      {#each staff as s (s.id)}<option value={s.id}>{s.name}</option>{/each}
++                    </select>
++                  {:else}{r.coachName ?? '-'}{/if}
++                </td>
++                <td
++                  ><span class="rounded-full px-2 py-0.5 text-xs font-medium" style={shareStyle(r.share)}
++                    >{SHARE_LABEL[r.share]}</span
++                  ></td
++                >
++                <td class="tabular-nums">{r.encounters}</td>
++                <td>{date(r.lastMet)}</td>
++                <td>{date(r.nextFollowUp)}</td>
++                <td class="text-right"><Button variant="ghost" size="sm" onclick={() => open(r.id)}>Open</Button></td>
++              </tr>
++            {:else}
++              <tr><td colspan="7" class="text-muted-foreground py-4">No participants yet.</td></tr>
++            {/each}
++          </tbody>
++        </table>
++      </div>
++    </Card.Content>
++  </Card.Root>
++
++  {#if detail}
++    {@const d = detail}
++    <div class="flex flex-wrap items-baseline justify-between gap-2">
++      <h2 class="text-2xl font-semibold tracking-tight">{d.name}</h2>
++      <span class="rounded-full px-2.5 py-0.5 text-xs font-medium" style={shareStyle(d.share)}
++        >Shares: {SHARE_LABEL[d.share]}</span
++      >
++    </div>
++
++    <div class="grid gap-4 sm:grid-cols-4">
++      <div class="rounded-2xl border p-4">
++        <div class="text-muted-foreground text-xs">Courses completed</div>
++        <div class="text-2xl font-semibold tabular-nums">
++          {d.activity.completed}<span class="text-muted-foreground text-base"> / {d.activity.courses}</span>
++        </div>
++      </div>
++      <div class="rounded-2xl border p-4">
++        <div class="text-muted-foreground text-xs">Credit steps done</div>
++        <div class="text-2xl font-semibold tabular-nums">
++          {d.share === 'none' ? '-' : new Set(d.milestones.map((m) => m.kind)).size}<span
++            class="text-muted-foreground text-base"
++          >
++            / 5</span
++          >
++        </div>
++      </div>
++      <div class="rounded-2xl border p-4">
++        <div class="text-muted-foreground text-xs">Goals</div>
++        <div class="text-2xl font-semibold tabular-nums">{d.share === 'none' ? '-' : d.goals.length}</div>
++      </div>
++      <div class="rounded-2xl border p-4">
++        <div class="text-muted-foreground text-xs">Coaching sessions</div>
++        <div class="text-2xl font-semibold tabular-nums">{d.encounters.length}</div>
++      </div>
++    </div>
++
++    {#if d.share === 'none'}
++      <p class="text-muted-foreground rounded-xl border p-4 text-sm">
++        {d.name} keeps their credit progress and goals private. You can still log sessions with them. They can change this
++        on their Credit Journey page.
++      </p>
++    {:else}
++      <div class="grid gap-4 lg:grid-cols-2">
++        <Card.Root>
++          <Card.Header><Card.Title>Goals</Card.Title></Card.Header>
++          <Card.Content class="space-y-3">
++            {#each d.goals as g (g.id)}
++              {@const pct = g.kind === 'loan' ? (g.pctPaid ?? 0) : Math.round((g.onTime / g.targetMonths) * 100)}
++              <div>
++                <div class="flex justify-between gap-2 text-sm">
++                  <span class="font-medium">{g.title}</span>
++                  <span class="text-muted-foreground text-xs"
++                    >{KIND_LABEL[g.kind]}{g.status === 'done' ? ' · Complete' : ''}</span
++                  >
++                </div>
++                <div class="mt-1.5 h-1.5 overflow-hidden rounded-full" style="background:var(--muted)">
++                  <div
++                    class="h-full rounded-full"
++                    style="width:{Math.max(3, Math.min(100, pct))}%;background:var(--primary)"
++                  ></div>
++                </div>
++                <div class="text-muted-foreground mt-1 text-xs">
++                  {g.kind === 'loan'
++                    ? `${pct}% paid${g.amount != null ? ` of ${money(g.amount)}` : ''}`
++                    : `${g.onTime} on-time check-ins of ${g.targetMonths}`} · {g.subgoalsDone} of {g.subgoals} sub-goals
++                </div>
++              </div>
++            {:else}
++              <p class="text-muted-foreground text-sm">No goals yet.</p>
++            {/each}
++          </Card.Content>
++        </Card.Root>
++        <Card.Root>
++          <Card.Header><Card.Title>Credit milestones</Card.Title></Card.Header>
++          <Card.Content>
++            <ul class="divide-y text-sm">
++              {#each d.milestones as m, i (i)}
++                <li class="flex justify-between gap-2 py-2">
++                  <span>{m.kind}{m.note ? `: ${m.note}` : ''}</span>
++                  <span class="text-muted-foreground">{m.score ? `${m.score} · ` : ''}{date(m.recordedOn)}</span>
++                </li>
++              {:else}
++                <li class="text-muted-foreground py-2">Nothing logged yet.</li>
++              {/each}
++            </ul>
++            {#if d.share === 'progress'}
++              <p class="text-muted-foreground mt-2 text-xs">
++                Scores, notes and dollar amounts are not shared with you.
++              </p>
++            {/if}
++          </Card.Content>
++        </Card.Root>
++      </div>
++    {/if}
++
++    <div class="grid gap-4 lg:grid-cols-5">
++      <Card.Root class="lg:col-span-2">
++        <Card.Header>
++          <Card.Title>Log a session</Card.Title>
++          <Card.Description>{d.name} can see what you write here. No account numbers or ID numbers.</Card.Description>
++        </Card.Header>
++        <Card.Content class="space-y-3">
++          <div class="grid grid-cols-2 gap-2">
++            <Input type="date" bind:value={form.metOn} />
++            <Input type="number" min="1" max="600" bind:value={form.minutes} placeholder="Minutes" />
++          </div>
++          <select class={field} bind:value={form.kind}>
++            {#each types as t (t)}<option value={t}>{t}</option>{/each}
++          </select>
++          <div>
++            <div class="text-muted-foreground mb-1.5 text-xs">Supported with</div>
++            <div class="flex flex-wrap gap-1.5">
++              {#each topics as t (t)}
++                {@const on = form.topics.includes(t)}
++                <button
++                  class="rounded-full px-3 py-1 text-xs"
++                  style={on ? primary : 'background:var(--muted)'}
++                  onclick={() => toggleTopic(t)}>{t}</button
++                >
++              {/each}
++            </div>
++          </div>
++          <textarea class={field} rows="3" placeholder="What you worked on" bind:value={form.summary}></textarea>
++          <Input placeholder="Next step" bind:value={form.nextStep} />
++          <label class="block space-y-1 text-xs">
++            <span class="text-muted-foreground">Follow up on (optional)</span>
++            <Input type="date" bind:value={form.followUpOn} />
++          </label>
++          <button
++            class="rounded-md px-4 py-2 text-sm font-medium"
++            style={primary}
++            onclick={saveEncounter}
++            disabled={saving}>{saving ? 'Saving...' : 'Log session'}</button
++          >
++          {#if formMsg}<p class="text-sm">{formMsg}</p>{/if}
++        </Card.Content>
++      </Card.Root>
++
++      <Card.Root class="lg:col-span-3">
++        <Card.Header><Card.Title>Sessions</Card.Title></Card.Header>
++        <Card.Content>
++          <ol class="space-y-4">
++            {#each d.encounters as e (e.id)}
++              <li class="relative border-l-2 pl-4" style="border-color:var(--primary)">
++                <div class="flex flex-wrap items-baseline justify-between gap-2">
++                  <span class="text-sm font-semibold">{date(e.metOn)} · {e.kind} · {e.minutes} min</span>
++                  <span class="text-muted-foreground text-xs">
++                    {e.coachName}
++                    {#if d.isAdmin || e.coachId === d.me}
++                      · <button class="underline" onclick={() => removeEncounter(e.id)}>Remove</button>
++                    {/if}
++                  </span>
++                </div>
++                {#if e.topics.length}
++                  <div class="mt-1 flex flex-wrap gap-1">
++                    {#each e.topics as t (t)}<span
++                        class="rounded-full px-2 py-0.5 text-[11px]"
++                        style="background:var(--muted)">{t}</span
++                      >{/each}
++                  </div>
++                {/if}
++                {#if e.summary}<p class="mt-1 text-sm">{e.summary}</p>{/if}
++                {#if e.nextStep || e.followUpOn}
++                  <p class="text-muted-foreground mt-1 text-xs">
++                    {e.nextStep ? `Next: ${e.nextStep}` : ''}{e.followUpOn ? ` · Follow up ${date(e.followUpOn)}` : ''}
++                  </p>
++                {/if}
++              </li>
++            {:else}
++              <li class="text-muted-foreground text-sm">No sessions logged yet.</li>
++            {/each}
++          </ol>
++        </Card.Content>
++      </Card.Root>
++    </div>
++  {/if}
++</div>
+diff --git a/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte b/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
+index fe97cee..1b69948 100644
+--- a/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
++++ b/apps/dashboard/src/lib/features/scrybe/credit-tracker.svelte
+@@ -29,19 +29,19 @@
+       value: 'none',
+       icon: 'lock',
+       label: 'Only me',
+-      help: "Program staff can't see your steps, scores or notes. Nothing about your credit is sent to our email system."
++      help: "Your coach and program staff can't see your credit steps, scores or goals. Nothing about your credit is sent to our email system."
+     },
+     {
+       value: 'progress',
+       icon: 'eye',
+       label: 'Share my progress',
+-      help: 'Staff see which steps you finished, not your scores or notes. You may get follow-up emails when you finish a step.'
++      help: 'Your coach sees which steps you finished and how your goals are going, but not your scores, notes or dollar amounts. You may get follow-up emails when you finish a step.'
+     },
+     {
+       value: 'full',
+       icon: 'chart',
+       label: 'Share my progress and scores',
+-      help: 'Staff see your steps, scores and notes so they can coach you.'
++      help: 'Your coach sees your steps, scores, notes and goal amounts so they can help you plan.'
+     }
+   ] as const;
+   async function loadConsent() {
+diff --git a/apps/dashboard/src/lib/features/scrybe/impact.svelte b/apps/dashboard/src/lib/features/scrybe/impact.svelte
+index 1ebdce9..4403271 100644
+--- a/apps/dashboard/src/lib/features/scrybe/impact.svelte
++++ b/apps/dashboard/src/lib/features/scrybe/impact.svelte
+@@ -2,8 +2,33 @@
+   import * as Card from '@cio/ui/base/card';
+   import { Button } from '@cio/ui/base/button';
+   import { currentOrg } from '$lib/utils/store/org';
++  import { Input } from '@cio/ui/base/input';
++  import { get } from 'svelte/store';
++  import { getRequestBaseUrl } from '$lib/utils/services/api';
+   import { scrybeApi, type Impact } from './api';
+ 
++  // Grant reports: de-identified CSV exports for a date range
++  const yearStart = `${new Date().getFullYear()}-01-01`;
++  let range = $state({ from: yearStart, to: new Date().toISOString().slice(0, 10) });
++  let exportMsg = $state('');
++  async function exportCsv(file: 'summary' | 'participants' | 'encounters') {
++    exportMsg = '';
++    try {
++      const q = new URLSearchParams({ from: range.from, to: range.to });
++      const res = await fetch(`${getRequestBaseUrl()}/scrybe/coaching/export/${file}.csv?${q}`, {
++        credentials: 'include',
++        headers: { 'cio-org-id': get(currentOrg)?.id ?? '' }
++      });
++      if (!res.ok) throw new Error(`Export failed (${res.status})`);
++      const a = document.createElement('a');
++      a.href = URL.createObjectURL(await res.blob());
++      a.download = `scrybe-${file}-${range.from}-to-${range.to}.csv`;
++      a.click();
++    } catch (e) {
++      exportMsg = (e as Error).message;
++    }
++  }
++
+   let data: Impact | null = $state(null);
+   let error = $state('');
+ 
+@@ -66,6 +91,32 @@
+       <Button variant="outline" onclick={downloadCsv}>Download CSV</Button>
+     </div>
+ 
++    <Card.Root>
++      <Card.Header>
++        <Card.Title>Grant reports</Card.Title>
++        <Card.Description>
++          Download de-identified spreadsheets for a reporting period. Participants appear as codes, never names. Credit
++          and goal numbers include only people who agreed to be counted.
++        </Card.Description>
++      </Card.Header>
++      <Card.Content class="space-y-3">
++        <div class="flex flex-wrap items-end gap-3">
++          <label class="space-y-1 text-xs"
++            ><span class="text-muted-foreground">From</span><Input type="date" bind:value={range.from} /></label
++          >
++          <label class="space-y-1 text-xs"
++            ><span class="text-muted-foreground">To</span><Input type="date" bind:value={range.to} /></label
++          >
++        </div>
++        <div class="flex flex-wrap gap-2">
++          <Button onclick={() => exportCsv('summary')}>Summary</Button>
++          <Button variant="outline" onclick={() => exportCsv('participants')}>One row per participant</Button>
++          <Button variant="outline" onclick={() => exportCsv('encounters')}>Coaching session log</Button>
++        </div>
++        {#if exportMsg}<p class="text-sm text-red-600">{exportMsg}</p>{/if}
++      </Card.Content>
++    </Card.Root>
++
+     <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
+       {#each [['People reached', t.members, 'members in the academy'], ['Enrollments', t.enrollments, `across ${t.courses} workshops`], ['Completion rate', `${pct(t.completions, t.enrollments)}%`, `${t.completions} finished`], ['Certificates', t.certificates, 'issued']] as [label, value, sub]}
+         <Card.Root>
+diff --git a/apps/dashboard/src/lib/features/scrybe/my-goals.svelte b/apps/dashboard/src/lib/features/scrybe/my-goals.svelte
+index 3673d3b..0af05ed 100644
+--- a/apps/dashboard/src/lib/features/scrybe/my-goals.svelte
++++ b/apps/dashboard/src/lib/features/scrybe/my-goals.svelte
+@@ -28,7 +28,23 @@
+   const selected = $derived(goals.find((g) => g.id === selectedId) ?? goals[0]);
+   const sum = $derived(selected ? summary(selected) : null);
+ 
++  // The participant's coach and the sessions logged with them
++  type Session = {
++    metOn: string;
++    kind: string;
++    minutes: number;
++    topics: string[];
++    summary: string | null;
++    nextStep: string | null;
++    followUpOn: string | null;
++    coachName: string;
++  };
++  let coaching: { coach: { name: string } | null; sessions: Session[] } | null = $state(null);
++
+   async function load() {
++    scrybeApi<typeof coaching>('/coaching/mine')
++      .then((d) => (coaching = d))
++      .catch(() => {});
+     goals = await scrybeApi<Goal[]>('/goals');
+     if (!goals.find((g) => g.id === selectedId)) selectedId = goals[0]?.id ?? '';
+     creating = creating || !goals.length;
+@@ -592,7 +608,36 @@
+       </Card.Root>
+     {/if}
+     <p class="text-muted-foreground text-xs">
+-      Your goals are private to you. Program staff can't see them. Don't type full account numbers anywhere here.
++      Who can see your goals follows your privacy choice on the Credit Journey page. Don't type full account numbers
++      anywhere here.
+     </p>
+   {/if}
++
++  {#if coaching && (coaching.coach || coaching.sessions.length)}
++    {@const next = coaching.sessions.find((x) => x.followUpOn && x.followUpOn.slice(0, 10) >= todayIso())}
++    <Card.Root>
++      <Card.Header>
++        <Card.Title>Your coach{coaching.coach ? `: ${coaching.coach.name}` : ''}</Card.Title>
++        <Card.Description>
++          {next
++            ? `Next follow-up ${shortDate(next.followUpOn!)}${next.nextStep ? `: ${next.nextStep}` : ''}`
++            : 'Notes from your sessions show up here.'}
++        </Card.Description>
++      </Card.Header>
++      <Card.Content>
++        <ol class="space-y-3">
++          {#each coaching.sessions.slice(0, 5) as x, i (i)}
++            <li class="border-l-2 pl-3" style="border-color:var(--primary)">
++              <div class="text-sm font-medium">{shortDate(x.metOn)} · {x.kind}</div>
++              {#if x.topics.length}<div class="text-muted-foreground text-xs">{x.topics.join(' · ')}</div>{/if}
++              {#if x.summary}<p class="text-sm">{x.summary}</p>{/if}
++              {#if x.nextStep}<p class="text-muted-foreground text-xs">Next: {x.nextStep}</p>{/if}
++            </li>
++          {:else}
++            <li class="text-muted-foreground text-sm">No sessions yet.</li>
++          {/each}
++        </ol>
++      </Card.Content>
++    </Card.Root>
++  {/if}
+ </div>
+diff --git a/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts b/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts
+index 8f3f8df..983f5b3 100644
+--- a/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts
++++ b/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts
+@@ -209,6 +209,13 @@ export const baseNavConfig: NavItemConfig[] = [
+     icon: PeopleIcon,
+     matchPattern: '^/org/[^/]+/directory(/.*)?$'
+   },
++  {
++    group: 'people',
++    titleKey: 'Coaching',
++    path: '/coaching',
++    icon: GoalIcon,
++    matchPattern: '^/org/[^/]+/coaching(/.*)?$'
++  },
+   {
+     group: 'people',
+     titleKey: 'org_navigation.community',
+diff --git a/apps/dashboard/src/routes/(app)/org/[slug]/coaching/+page.svelte b/apps/dashboard/src/routes/(app)/org/[slug]/coaching/+page.svelte
+new file mode 100644
+index 0000000..62a2e0c
+--- /dev/null
++++ b/apps/dashboard/src/routes/(app)/org/[slug]/coaching/+page.svelte
+@@ -0,0 +1,22 @@
++<script lang="ts">
++  import * as Page from '@cio/ui/base/page';
++  import Coaching from '$lib/features/scrybe/coaching.svelte';
++</script>
++
++<svelte:head><title>Coaching - Scrybe Academy</title></svelte:head>
++
++<Page.Root class="w-full">
++  <Page.Header>
++    <Page.HeaderContent>
++      <Page.Title>Coaching</Page.Title>
++      <p class="ui:text-muted-foreground text-sm">
++        Your participants, what they have shared with you, and every session you log with them.
++      </p>
++    </Page.HeaderContent>
++  </Page.Header>
++  <Page.Body>
++    {#snippet child()}
++      <Coaching />
++    {/snippet}
++  </Page.Body>
++</Page.Root>
+-- 
+2.43.0
+

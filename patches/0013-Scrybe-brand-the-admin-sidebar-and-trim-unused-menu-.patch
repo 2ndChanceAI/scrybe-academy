@@ -1,0 +1,114 @@
+From 481e7c121071eace1051a767c1bb43851b18c66d Mon Sep 17 00:00:00 2001
+From: Scrybe Solutions <dev@scrybesolutions.com>
+Date: Mon, 9 Nov 2026 07:54:19 -0800
+Subject: [PATCH] Scrybe: brand the admin sidebar and trim unused menu items
+
+Header shows the academy's own logo and name instead of the ClassroomIO
+mark and plan badge. Home, Cohorts, Media, Tags and Widgets are hidden
+from the sidebar (still reachable by URL).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KvbYiLx83QyswKKtxCWAHs
+---
+ .../features/ui/navigation/org-navigation.ts  |  5 ++++
+ .../ui/sidebar/org-sidebar/app-logo.svelte    | 29 ++++++-------------
+ 2 files changed, 14 insertions(+), 20 deletions(-)
+
+diff --git a/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts b/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts
+index 983f5b3..0cafe25 100644
+--- a/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts
++++ b/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts
+@@ -101,6 +101,7 @@ export const baseNavConfig: NavItemConfig[] = [
+   {
+     group: null,
+     titleKey: 'org_navigation.home',
++    hideFromSidebar: true, // Scrybe: not used yet; page still works by URL
+     path: '',
+     icon: HomeIcon,
+     matchPattern: '^/org/[^/]+/?$'
+@@ -157,6 +158,7 @@ export const baseNavConfig: NavItemConfig[] = [
+   {
+     group: 'content',
+     titleKey: 'org_navigation.cohorts',
++    hideFromSidebar: true, // Scrybe: not used yet; page still works by URL
+     path: '/cohorts',
+     icon: GoalIcon,
+     countKey: 'cohorts',
+@@ -165,6 +167,7 @@ export const baseNavConfig: NavItemConfig[] = [
+   {
+     group: 'content',
+     titleKey: 'org_navigation.media',
++    hideFromSidebar: true, // Scrybe: not used yet; page still works by URL
+     path: '/media',
+     icon: AttachmentIcon,
+     countKey: 'media',
+@@ -173,6 +176,7 @@ export const baseNavConfig: NavItemConfig[] = [
+   {
+     group: 'content',
+     titleKey: 'org_navigation.tags',
++    hideFromSidebar: true, // Scrybe: not used yet; page still works by URL
+     path: '/tags',
+     icon: TagIcon,
+     requiresAdmin: true,
+@@ -182,6 +186,7 @@ export const baseNavConfig: NavItemConfig[] = [
+   {
+     group: 'distribute',
+     titleKey: 'org_navigation.widgets',
++    hideFromSidebar: true, // Scrybe: not used yet; page still works by URL
+     path: '/widgets',
+     icon: WidgetsIcon,
+     matchPattern: '^(/org/[^/]+/widgets(/.*)?|/widgets/[^/]+(/.*)?)$'
+diff --git a/apps/dashboard/src/lib/features/ui/sidebar/org-sidebar/app-logo.svelte b/apps/dashboard/src/lib/features/ui/sidebar/org-sidebar/app-logo.svelte
+index 1ecc091..6a30485 100644
+--- a/apps/dashboard/src/lib/features/ui/sidebar/org-sidebar/app-logo.svelte
++++ b/apps/dashboard/src/lib/features/ui/sidebar/org-sidebar/app-logo.svelte
+@@ -1,16 +1,12 @@
+ <script lang="ts">
+   import * as Avatar from '@cio/ui/base/avatar';
+   import * as Sidebar from '@cio/ui/base/sidebar';
+-  import { currentOrg, currentOrgPlan } from '$lib/utils/store/org';
+-  import { Badge } from '@cio/ui/base/badge';
+-  import { PLAN_NAMES, PLAN } from '@cio/utils/plans';
+-  import { BRAND_ROOT_DOMAIN, TENANT_ROOT_DOMAIN } from '@cio/utils/constants';
++  import { currentOrg } from '$lib/utils/store/org';
+ 
+-  const plan = $derived($currentOrgPlan?.planName || PLAN.BASIC);
+-  const utmSource = $derived(
+-    $currentOrg.customDomain ||
+-      ($currentOrg.siteName ? `${$currentOrg.siteName}.${TENANT_ROOT_DOMAIN}` : BRAND_ROOT_DOMAIN)
+-  );
++  // Scrybe: show the academy's own logo and name instead of the ClassroomIO product mark and plan badge.
++  // The plan itself is unchanged; this only changes what the header shows.
++  const name = $derived($currentOrg?.name || 'Academy');
++  const logo = $derived($currentOrg?.avatarUrl || '/logo-192.png');
+ </script>
+ 
+ <Sidebar.Menu>
+@@ -20,20 +16,13 @@
+       class="ui:data-[state=open]:bg-sidebar-accent ui:data-[state=open]:text-sidebar-accent-foreground"
+     >
+       {#snippet child({ props })}
+-        <a
+-          href="https://{BRAND_ROOT_DOMAIN}?utm_source={utmSource}"
+-          target="_blank"
+-          rel="noopener noreferrer"
+-          {...props}
+-        >
++        <a href="/" target="_blank" rel="noopener noreferrer" data-testid="org-sidebar-brand" {...props}>
+           <Avatar.Root class="flex size-6 items-center justify-center">
+-            <Avatar.Image src="/logo-192.png" alt="ClassroomIO logo" />
++            <Avatar.Image src={logo} alt="{name} logo" />
++            <Avatar.Fallback>{name.slice(0, 1)}</Avatar.Fallback>
+           </Avatar.Root>
+ 
+-          <span class="truncate font-normal">ClassroomIO</span>
+-          <Badge variant="outline" class="capitalize">
+-            {PLAN_NAMES[plan] || plan}
+-          </Badge>
++          <span class="truncate font-medium">{name}</span>
+         </a>
+       {/snippet}
+     </Sidebar.MenuButton>
+-- 
+2.43.0
+

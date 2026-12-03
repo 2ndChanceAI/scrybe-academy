@@ -1,0 +1,462 @@
+From aef729692d9b78c1d612151395157cd815caf38c Mon Sep 17 00:00:00 2001
+From: Scrybe Solutions <rj@scrybesolutions.com>
+Date: Sun, 8 Nov 2026 17:52:28 -0800
+Subject: [PATCH 2/2] Scrybe Academy: Wix Sync (outgoing events to Wix
+ automations)
+
+---
+ apps/api/src/routes/scrybe/index.ts           |   5 +
+ apps/api/src/routes/scrybe/wix-sync.ts        | 224 ++++++++++++++++++
+ .../src/lib/features/scrybe/wix-sync.svelte   | 130 ++++++++++
+ .../features/ui/navigation/org-navigation.ts  |   9 +
+ .../(app)/org/[slug]/wix-sync/+page.svelte    |  20 ++
+ 5 files changed, 388 insertions(+)
+ create mode 100644 apps/api/src/routes/scrybe/wix-sync.ts
+ create mode 100644 apps/dashboard/src/lib/features/scrybe/wix-sync.svelte
+ create mode 100644 apps/dashboard/src/routes/(app)/org/[slug]/wix-sync/+page.svelte
+
+diff --git a/apps/api/src/routes/scrybe/index.ts b/apps/api/src/routes/scrybe/index.ts
+index 126e961..8f7040f 100644
+--- a/apps/api/src/routes/scrybe/index.ts
++++ b/apps/api/src/routes/scrybe/index.ts
+@@ -7,6 +7,7 @@
+  *  POST /scrybe/credit          Log a milestone for yourself
+  *  GET  /scrybe/impact          Admin: funder-ready numbers for the whole academy
+  *  POST /scrybe/wix/:siteName/enroll?key=...  Wix "Send HTTP request" -> course invite email
++ *  /scrybe/wix-sync               Admin: outgoing events to a Wix automation (see wix-sync.ts)
+  *
+  * Data model for credit tracking follows the goal -> progress note -> report
+  * pattern from KoNote (MIT, github.com/LogicalOutcomes/konote).
+@@ -20,6 +21,9 @@ import { authMiddleware } from '@api/middlewares/auth';
+ import { orgMemberMiddleware } from '@api/middlewares/org-member';
+ import { orgAdminMiddleware } from '@api/middlewares/org-admin';
+ import { createStudentInvite } from '@api/services/course/invite';
++import { startWixSync, wixSyncRouter } from './wix-sync';
++
++startWixSync();
+ 
+ const rows = <T>(r: unknown) => ((r as { rows?: T[] }).rows ?? (r as T[])) as T[];
+ 
+@@ -86,6 +90,7 @@ const ZWixEnroll = z.object({
+ });
+ 
+ export const scrybeRouter = new Hono()
++  .route('/wix-sync', wixSyncRouter)
+   .get('/directory', authMiddleware, orgMemberMiddleware, async (c) => {
+     await ensureTables();
+     const orgId = c.req.header('cio-org-id')!;
+diff --git a/apps/api/src/routes/scrybe/wix-sync.ts b/apps/api/src/routes/scrybe/wix-sync.ts
+new file mode 100644
+index 0000000..6dee828
+--- /dev/null
++++ b/apps/api/src/routes/scrybe/wix-sync.ts
+@@ -0,0 +1,224 @@
++/**
++ * Scrybe Wix Sync: our own outgoing event feed to a Wix "Webhook received" automation.
++ * Written for the Scrybe fork; independent of ClassroomIO's webhook module.
++ *
++ * Every minute it looks for new events in each org that has a Wix URL saved and
++ * POSTs one JSON body per event. Each event is sent once (tracked in scrybe_outbound).
++ * Only events that happen after sync is switched on are sent, so history is not replayed.
++ *
++ * Events: course.enrolled, course.completed, course.certificate_issued, credit.milestone_logged
++ */
++import { z } from 'zod';
++import { sql } from 'drizzle-orm';
++import { zValidator } from '@hono/zod-validator';
++import { db } from '@cio/db/drizzle';
++import { Hono } from '@api/utils/hono';
++import { authMiddleware } from '@api/middlewares/auth';
++import { orgAdminMiddleware } from '@api/middlewares/org-admin';
++
++const rows = <T>(r: unknown) => ((r as { rows?: T[] }).rows ?? (r as T[])) as T[];
++
++let ready: Promise<void> | null = null;
++export function ensureSyncTables() {
++  ready ??= (async () => {
++    await db.execute(sql`
++      create table if not exists scrybe_wix_sync (
++        organization_id uuid primary key,
++        url text not null,
++        enabled boolean not null default true,
++        enabled_at timestamptz not null default now(),
++        updated_at timestamptz not null default now()
++      )`);
++    await db.execute(sql`
++      create table if not exists scrybe_outbound (
++        id uuid primary key default gen_random_uuid(),
++        organization_id uuid not null,
++        event_key text not null unique,
++        event text not null,
++        payload jsonb not null,
++        status int,
++        error text,
++        attempts int not null default 0,
++        created_at timestamptz not null default now(),
++        sent_at timestamptz
++      )`);
++  })();
++  return ready;
++}
++
++type Pending = { event_key: string; event: string; payload: Record<string, unknown> };
++
++/** New events for one org since sync was switched on. */
++async function collectEvents(orgId: string, since: string): Promise<Pending[]> {
++  const base = sql`
++    from groupmember gm
++    join course c on c.group_id = gm.group_id
++    join "group" g on g.id = c.group_id
++    join profile p on p.id = gm.profile_id
++    where g.organization_id = ${orgId} and gm.role_id = 3`;
++  const person = sql`p.email, p.fullname, c.title as course, c.slug as course_slug`;
++  const enrolled = rows<Record<string, string>>(
++    await db.execute(sql`select gm.id, gm.created_at as at, ${person} ${base} and gm.created_at > ${since}`)
++  );
++  const completed = rows<Record<string, string>>(
++    await db.execute(sql`select gm.id, gm.completed_at as at, ${person} ${base} and gm.completed_at > ${since}`)
++  );
++  const certs = rows<Record<string, string>>(
++    await db.execute(
++      sql`select gm.id, gm.certificate_earned_at as at, ${person} ${base} and gm.certificate_earned_at > ${since}`
++    )
++  );
++  const credit = rows<Record<string, string | number>>(
++    await db.execute(sql`
++      select m.id, m.created_at as at, m.kind, m.score, p.email, p.fullname
++      from scrybe_credit_milestone m join profile p on p.id = m.profile_id
++      where m.organization_id = ${orgId} and m.created_at > ${since}`)
++  );
++
++  const who = (r: Record<string, unknown>) => {
++    const full = String(r.fullname ?? '').trim();
++    const [firstName, ...rest] = full.split(' ');
++    return { email: String(r.email ?? ''), fullName: full, firstName: firstName ?? '', lastName: rest.join(' ') };
++  };
++  const out: Pending[] = [];
++  // Every event carries the same fields so one Wix field mapping works for all of them.
++  const shape = (event: string, r: Record<string, unknown>) => ({
++    event,
++    ...who(r),
++    course: String(r.course ?? ''),
++    courseSlug: String(r.course_slug ?? ''),
++    milestone: String(r.kind ?? ''),
++    score: r.score == null ? '' : String(r.score),
++    at: new Date(String(r.at)).toISOString()
++  });
++  for (const r of enrolled)
++    out.push({ event_key: `enrolled:${r.id}`, event: 'course.enrolled', payload: shape('course.enrolled', r) });
++  for (const r of completed)
++    out.push({ event_key: `completed:${r.id}`, event: 'course.completed', payload: shape('course.completed', r) });
++  for (const r of certs)
++    out.push({
++      event_key: `certificate:${r.id}`,
++      event: 'course.certificate_issued',
++      payload: shape('course.certificate_issued', r)
++    });
++  for (const r of credit)
++    out.push({
++      event_key: `credit:${r.id}`,
++      event: 'credit.milestone_logged',
++      payload: shape('credit.milestone_logged', r)
++    });
++  return out;
++}
++
++async function post(url: string, body: unknown) {
++  try {
++    const res = await fetch(url, {
++      method: 'POST',
++      headers: { 'content-type': 'application/json', 'user-agent': 'ScrybeAcademy-WixSync/1.0' },
++      body: JSON.stringify(body),
++      signal: AbortSignal.timeout(10_000)
++    });
++    return { status: res.status, error: res.ok ? null : (await res.text()).slice(0, 300) };
++  } catch (e) {
++    return { status: 0, error: (e as Error).message.slice(0, 300) };
++  }
++}
++
++/** One pass: queue new events, then send anything unsent (retries up to 5 times). */
++export async function runWixSync() {
++  await ensureSyncTables();
++  const orgs = rows<{ organization_id: string; url: string; enabled_at: string }>(
++    await db.execute(sql`select organization_id, url, enabled_at from scrybe_wix_sync where enabled`)
++  );
++  for (const o of orgs) {
++    for (const e of await collectEvents(o.organization_id, o.enabled_at)) {
++      const body = e.payload;
++      await db.execute(sql`
++        insert into scrybe_outbound (organization_id, event_key, event, payload)
++        values (${o.organization_id}, ${e.event_key}, ${e.event}, ${JSON.stringify(body)}::jsonb)
++        on conflict (event_key) do nothing`);
++    }
++    const queue = rows<{ id: string; payload: unknown }>(
++      await db.execute(sql`
++        select id, payload from scrybe_outbound
++        where organization_id = ${o.organization_id} and sent_at is null and attempts < 5
++        order by created_at limit 50`)
++    );
++    for (const q of queue) {
++      const r = await post(o.url, q.payload);
++      const ok = r.status >= 200 && r.status < 300;
++      await db.execute(sql`
++        update scrybe_outbound set status = ${r.status}, error = ${r.error}, attempts = attempts + 1,
++          sent_at = ${ok ? sql`now()` : sql`null`} where id = ${q.id}`);
++    }
++  }
++}
++
++let timer: ReturnType<typeof setInterval> | null = null;
++export function startWixSync(intervalMs = 60_000) {
++  if (timer || process.env.SCRYBE_WIX_SYNC === 'off') return;
++  timer = setInterval(() => runWixSync().catch((e) => console.error('[scrybe-wix-sync]', e)), intervalMs);
++}
++
++const ZSettings = z.object({
++  url: z.string().url().startsWith('https://').or(z.literal('')),
++  enabled: z.boolean().default(true)
++});
++
++export const wixSyncRouter = new Hono()
++  .get('/', authMiddleware, orgAdminMiddleware, async (c) => {
++    await ensureSyncTables();
++    const orgId = c.req.header('cio-org-id')!;
++    const [settings] = rows<Record<string, unknown>>(
++      await db.execute(
++        sql`select url, enabled, enabled_at as "enabledAt" from scrybe_wix_sync where organization_id = ${orgId}`
++      )
++    );
++    const log = rows<Record<string, unknown>>(
++      await db.execute(sql`
++        select id, event, payload->>'email' as email, payload->>'course' as course, payload->>'milestone' as milestone,
++               status, error, attempts, created_at as "createdAt", sent_at as "sentAt"
++        from scrybe_outbound where organization_id = ${orgId} order by created_at desc limit 25`)
++    );
++    return c.json({ success: true, data: { settings: settings ?? null, log } });
++  })
++  .put('/', authMiddleware, orgAdminMiddleware, zValidator('json', ZSettings), async (c) => {
++    await ensureSyncTables();
++    const orgId = c.req.header('cio-org-id')!;
++    const b = c.req.valid('json');
++    if (!b.url) {
++      await db.execute(sql`delete from scrybe_wix_sync where organization_id = ${orgId}`);
++      return c.json({ success: true, data: null });
++    }
++    await db.execute(sql`
++      insert into scrybe_wix_sync (organization_id, url, enabled) values (${orgId}, ${b.url}, ${b.enabled})
++      on conflict (organization_id) do update set url = excluded.url, enabled = excluded.enabled, updated_at = now(),
++        enabled_at = case when scrybe_wix_sync.enabled then scrybe_wix_sync.enabled_at else now() end`);
++    return c.json({ success: true, data: { url: b.url, enabled: b.enabled } });
++  })
++  .post('/test', authMiddleware, orgAdminMiddleware, async (c) => {
++    await ensureSyncTables();
++    const orgId = c.req.header('cio-org-id')!;
++    const [s] = rows<{ url: string }>(
++      await db.execute(sql`select url from scrybe_wix_sync where organization_id = ${orgId}`)
++    );
++    if (!s) return c.json({ success: false, error: 'Save a Wix URL first' }, 400);
++    const sample = {
++      event: 'test',
++      email: 'jordan.sample@example.com',
++      fullName: 'Jordan Sample',
++      firstName: 'Jordan',
++      lastName: 'Sample',
++      course: 'Build for Business',
++      courseSlug: 'build-for-business',
++      milestone: '',
++      score: '',
++      at: new Date().toISOString()
++    };
++    const r = await post(s.url, sample);
++    return c.json({ success: r.status >= 200 && r.status < 300, data: r, error: r.error ?? undefined });
++  })
++  .post('/run', authMiddleware, orgAdminMiddleware, async (c) => {
++    await runWixSync();
++    return c.json({ success: true, data: null });
++  });
+diff --git a/apps/dashboard/src/lib/features/scrybe/wix-sync.svelte b/apps/dashboard/src/lib/features/scrybe/wix-sync.svelte
+new file mode 100644
+index 0000000..4861d08
+--- /dev/null
++++ b/apps/dashboard/src/lib/features/scrybe/wix-sync.svelte
+@@ -0,0 +1,130 @@
++<script lang="ts">
++  import * as Card from '@cio/ui/base/card';
++  import { Button } from '@cio/ui/base/button';
++  import { Input } from '@cio/ui/base/input';
++  import { currentOrg } from '$lib/utils/store/org';
++  import { scrybeApi } from './api';
++
++  type LogRow = {
++    id: string;
++    event: string;
++    email: string;
++    course: string | null;
++    milestone: string | null;
++    status: number | null;
++    error: string | null;
++    attempts: number;
++    createdAt: string;
++    sentAt: string | null;
++  };
++
++  let url = $state('');
++  let enabled = $state(true);
++  let savedUrl = $state('');
++  let log: LogRow[] = $state([]);
++  let message = $state('');
++  let busy = $state(false);
++
++  const labels: Record<string, string> = {
++    'course.enrolled': 'Enrolled',
++    'course.completed': 'Completed a workshop',
++    'course.certificate_issued': 'Earned a certificate',
++    'credit.milestone_logged': 'Logged a credit milestone'
++  };
++
++  async function load() {
++    const d = await scrybeApi<{ settings: { url: string; enabled: boolean } | null; log: LogRow[] }>('/wix-sync');
++    url = savedUrl = d.settings?.url ?? '';
++    enabled = d.settings?.enabled ?? true;
++    log = d.log;
++  }
++
++  let loadedFor = '';
++  $effect(() => {
++    const id = $currentOrg?.id;
++    if (id && id !== loadedFor) {
++      loadedFor = id;
++      load().catch((e) => (message = e.message));
++    }
++  });
++
++  async function act(fn: () => Promise<unknown>, ok: string) {
++    busy = true;
++    message = '';
++    try {
++      await fn();
++      message = ok;
++      await load();
++    } catch (e) {
++      message = (e as Error).message;
++    } finally {
++      busy = false;
++    }
++  }
++
++  const save = () =>
++    act(
++      () => scrybeApi('/wix-sync', { method: 'PUT', body: JSON.stringify({ url: url.trim(), enabled }) }),
++      'Saved. New activity will be sent to Wix within a minute.'
++    );
++  const test = () =>
++    act(() => scrybeApi('/wix-sync/test', { method: 'POST' }), 'Test event sent. Check your Wix automation.');
++  const runNow = () => act(() => scrybeApi('/wix-sync/run', { method: 'POST' }), 'Sync finished.');
++</script>
++
++<div class="max-w-4xl space-y-6">
++  <Card.Root>
++    <Card.Header>
++      <Card.Title>Connect a Wix automation</Card.Title>
++      <Card.Description>
++        In Wix, create an automation with the "Webhook received" trigger, copy its URL, and paste it here. Every
++        enrollment, completion, certificate, and credit milestone is sent to it, so Wix can label contacts and send
++        follow-up emails.
++      </Card.Description>
++    </Card.Header>
++    <Card.Content class="space-y-3">
++      <Input placeholder="https://www.wixapis.com/..." bind:value={url} />
++      <label class="flex items-center gap-2 text-sm">
++        <input type="checkbox" bind:checked={enabled} /> Sync is on
++      </label>
++      <div class="flex flex-wrap gap-2">
++        <Button onclick={save} disabled={busy}>Save</Button>
++        <Button variant="outline" onclick={test} disabled={busy || !savedUrl}>Send test event</Button>
++        <Button variant="outline" onclick={runNow} disabled={busy || !savedUrl}>Sync now</Button>
++      </div>
++      {#if message}<p class="text-sm">{message}</p>{/if}
++      <p class="text-muted-foreground text-xs">
++        Fields in every event: event, email, firstName, lastName, fullName, course, courseSlug, milestone, score, at.
++        Only activity after you turn sync on is sent.
++      </p>
++    </Card.Content>
++  </Card.Root>
++
++  <Card.Root>
++    <Card.Header><Card.Title>Recent deliveries</Card.Title></Card.Header>
++    <Card.Content>
++      <table class="w-full text-sm">
++        <thead class="text-muted-foreground text-left">
++          <tr><th class="py-2">What happened</th><th>Who</th><th>Detail</th><th>Result</th><th>When</th></tr>
++        </thead>
++        <tbody>
++          {#each log as l (l.id)}
++            <tr class="border-t">
++              <td class="py-2">{labels[l.event] ?? l.event}</td>
++              <td>{l.email}</td>
++              <td>{l.course || l.milestone || ''}</td>
++              <td>
++                {#if l.sentAt}<span style="color:var(--primary)" class="font-medium">Delivered</span>
++                {:else if l.attempts >= 5}<span class="text-red-600">Failed ({l.status})</span>
++                {:else}<span class="text-muted-foreground">Retrying ({l.attempts}/5)</span>{/if}
++              </td>
++              <td class="text-muted-foreground">{new Date(l.createdAt).toLocaleString()}</td>
++            </tr>
++          {:else}
++            <tr><td colspan="5" class="text-muted-foreground py-4">Nothing sent yet.</td></tr>
++          {/each}
++        </tbody>
++      </table>
++    </Card.Content>
++  </Card.Root>
++</div>
+diff --git a/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts b/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts
+index b8c29b7..8f3f8df 100644
+--- a/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts
++++ b/apps/dashboard/src/lib/features/ui/navigation/org-navigation.ts
+@@ -238,6 +238,15 @@ export const baseNavConfig: NavItemConfig[] = [
+       { path: 'zapier', titleKey: 'automation.tabs.zapier' }
+     ]
+   },
++  {
++    group: 'automation',
++    titleKey: 'Wix Sync',
++    path: '/wix-sync',
++    icon: BotIcon,
++    requiresAdmin: true,
++    disableWhenNotAdmin: true,
++    matchPattern: '^/org/[^/]+/wix-sync(/.*)?$'
++  },
+   {
+     titleKey: 'org_navigation.settings',
+     path: '/settings',
+diff --git a/apps/dashboard/src/routes/(app)/org/[slug]/wix-sync/+page.svelte b/apps/dashboard/src/routes/(app)/org/[slug]/wix-sync/+page.svelte
+new file mode 100644
+index 0000000..9b1e6c3
+--- /dev/null
++++ b/apps/dashboard/src/routes/(app)/org/[slug]/wix-sync/+page.svelte
+@@ -0,0 +1,20 @@
++<script lang="ts">
++  import * as Page from '@cio/ui/base/page';
++  import WixSync from '$lib/features/scrybe/wix-sync.svelte';
++</script>
++
++<svelte:head><title>Wix Sync - Scrybe Academy</title></svelte:head>
++
++<Page.Root class="w-full">
++  <Page.Header>
++    <Page.HeaderContent>
++      <Page.Title>Wix Sync</Page.Title>
++      <p class="ui:text-muted-foreground text-sm">Send academy activity to your Wix automations.</p>
++    </Page.HeaderContent>
++  </Page.Header>
++  <Page.Body>
++    {#snippet child()}
++      <WixSync />
++    {/snippet}
++  </Page.Body>
++</Page.Root>
+-- 
+2.43.0
+

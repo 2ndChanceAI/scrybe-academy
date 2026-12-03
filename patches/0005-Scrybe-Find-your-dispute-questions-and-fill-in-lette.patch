@@ -1,0 +1,1463 @@
+From 6428e009cadf8c441526be445c7806e28cb78dd4 Mon Sep 17 00:00:00 2001
+From: Scrybe Solutions <dev@scrybesolutions.com>
+Date: Sun, 8 Nov 2026 18:43:08 -0800
+Subject: [PATCH] Scrybe: Find your dispute questions and fill-in letter
+ sections
+
+- Guided questions map a situation to the CFPB complaint category (product, issue,
+  sub-issue from the CFPB complaint database), the FCRA/FDCPA section that usually
+  applies, next steps, and the letter to start; runs in the browser, nothing saved
+- New debt collector letter (FDCPA 809(b) proof request, optional 805(c) stop)
+- Per-account fill-in sections: lender, account number (printed only), bureaus,
+  lender address, amount shown and correct amount; letter date, name, address
+- One letter per bureau (only its accounts) or per company; blanks print as lines
+- Saved record still holds only company, last 4, reason, short detail
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KvbYiLx83QyswKKtxCWAHs
+---
+ apps/api/src/routes/scrybe/documents.ts       |   2 +-
+ .../lib/features/scrybe/dispute-finder.svelte | 131 ++++
+ .../lib/features/scrybe/dispute-helper.svelte | 264 +++++---
+ .../src/lib/features/scrybe/letters.ts        | 256 +++++---
+ .../src/lib/features/scrybe/situations.ts     | 591 ++++++++++++++++++
+ 5 files changed, 1076 insertions(+), 168 deletions(-)
+ create mode 100644 apps/dashboard/src/lib/features/scrybe/dispute-finder.svelte
+ create mode 100644 apps/dashboard/src/lib/features/scrybe/situations.ts
+
+diff --git a/apps/api/src/routes/scrybe/documents.ts b/apps/api/src/routes/scrybe/documents.ts
+index 2b3b7b5..2da130d 100644
+--- a/apps/api/src/routes/scrybe/documents.ts
++++ b/apps/api/src/routes/scrybe/documents.ts
+@@ -86,7 +86,7 @@ const clean = (max: number) =>
+         });
+     });
+ 
+-export const DISPUTE_KINDS = ['bureau', 'identity-theft', 'company'] as const;
++export const DISPUTE_KINDS = ['bureau', 'identity-theft', 'company', 'collector'] as const;
+ const ZDispute = z.object({
+   kind: z.enum(DISPUTE_KINDS),
+   recipient: clean(160).pipe(z.string().min(2)),
+diff --git a/apps/dashboard/src/lib/features/scrybe/dispute-finder.svelte b/apps/dashboard/src/lib/features/scrybe/dispute-finder.svelte
+new file mode 100644
+index 0000000..5515d04
+--- /dev/null
++++ b/apps/dashboard/src/lib/features/scrybe/dispute-finder.svelte
+@@ -0,0 +1,131 @@
++<script lang="ts">
++  import * as Card from '@cio/ui/base/card';
++  import { Button } from '@cio/ui/base/button';
++  import { QUESTIONS, MATCHES, START, type Match } from './situations';
++
++  let { onUse }: { onUse: (m: Match) => void } = $props();
++
++  // Each step: the question shown and the answer picked (if any). Runs only in this browser.
++  type Step = { qid: string; answer?: string };
++  let steps: Step[] = $state([{ qid: START }]);
++  let match: Match | null = $state(null);
++
++  function pick(i: number, label: string, next: string) {
++    steps = [...steps.slice(0, i), { qid: steps[i].qid, answer: label }];
++    if (next.startsWith('m:')) match = MATCHES[next.slice(2)];
++    else {
++      match = null;
++      steps = [...steps, { qid: next }];
++    }
++  }
++  function back() {
++    if (match) {
++      match = null;
++      steps = [...steps.slice(0, -1), { qid: steps[steps.length - 1].qid }];
++      return;
++    }
++    if (steps.length > 1) steps = [...steps.slice(0, -2), { qid: steps[steps.length - 2].qid }];
++  }
++  function restart() {
++    steps = [{ qid: START }];
++    match = null;
++  }
++
++  const bubble = 'max-w-[85%] rounded-2xl px-4 py-2 text-sm';
++</script>
++
++<Card.Root>
++  <Card.Header>
++    <Card.Title>Find your dispute</Card.Title>
++    <Card.Description>
++      Answer a few quick questions. We'll point you to the most likely CFPB complaint category, the law that usually
++      applies, and the best letter to start with. Your answers stay on this page and are not saved.
++    </Card.Description>
++  </Card.Header>
++  <Card.Content class="space-y-3">
++    {#each steps as s, i (i + s.qid)}
++      {@const q = QUESTIONS[s.qid]}
++      <div class="flex">
++        <div class={bubble} style="background:var(--muted)">
++          <div class="font-medium">{q.ask}</div>
++          {#if q.help && !s.answer}<div class="text-muted-foreground text-xs">{q.help}</div>{/if}
++        </div>
++      </div>
++      {#if s.answer}
++        <div class="flex justify-end">
++          <div class={bubble} style="background:var(--primary);color:var(--primary-foreground)">{s.answer}</div>
++        </div>
++      {:else}
++        <div class="flex flex-wrap gap-2 pl-2">
++          {#each q.options as o (o.label)}
++            <button
++              class="hover:bg-muted rounded-full border px-3 py-1.5 text-left text-sm"
++              onclick={() => pick(i, o.label, o.next)}
++            >
++              {o.label}
++            </button>
++          {/each}
++        </div>
++      {/if}
++    {/each}
++
++    {#if match}
++      <div class="space-y-3 rounded-md border p-4 text-sm" style="border-color:var(--primary)">
++        <div class="text-muted-foreground text-xs font-semibold tracking-wide uppercase">Most likely match</div>
++        <div class="text-base font-semibold">{match.title}</div>
++        {#if match.urgent}
++          <div class="rounded-md border border-red-300 bg-red-50 p-2 font-medium text-red-800">{match.urgent}</div>
++        {/if}
++
++        <div>
++          <div class="font-medium">CFPB complaint category</div>
++          <div class="text-muted-foreground">
++            Product: {match.cfpb.product}<br />Issue: {match.cfpb.issue}
++            {#if match.cfpb.subIssue}<br />Sub-issue: {match.cfpb.subIssue}{/if}
++          </div>
++        </div>
++
++        <div>
++          <div class="font-medium">Law that usually applies</div>
++          <ul class="text-muted-foreground list-disc pl-5">
++            {#each match.laws as l (l.cite)}<li><b class="text-foreground">{l.cite}</b>: {l.plain}</li>{/each}
++          </ul>
++        </div>
++
++        <div>
++          <div class="font-medium">What to do</div>
++          <ol class="text-muted-foreground list-decimal pl-5">
++            {#each match.steps as st (st)}<li>{st}</li>{/each}
++          </ol>
++        </div>
++
++        <div class="flex flex-wrap gap-2 pt-1">
++          {#if match.letter}
++            <button
++              class="rounded-md px-4 py-2 text-sm font-medium"
++              style="background:var(--primary);color:var(--primary-foreground)"
++              onclick={() => onUse(match!)}
++            >
++              Start this letter
++            </button>
++          {/if}
++          <a
++            class="rounded-md border px-4 py-2 text-sm font-medium"
++            href="https://www.consumerfinance.gov/complaint/"
++            target="_blank"
++            rel="noopener">File with the CFPB</a
++          >
++        </div>
++        <p class="text-muted-foreground text-xs">
++          This is the most likely fit based on your answers, not legal advice. Bring it to a professional to review your
++          situation and advise on next steps.
++        </p>
++      </div>
++    {/if}
++
++    <div class="flex gap-2">
++      <Button variant="ghost" size="sm" onclick={back} disabled={steps.length === 1 && !match}>Back</Button>
++      <Button variant="ghost" size="sm" onclick={restart}>Start over</Button>
++    </div>
++  </Card.Content>
++</Card.Root>
+diff --git a/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte b/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
+index edc9699..84e98f8 100644
+--- a/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
++++ b/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
+@@ -8,7 +8,21 @@
+   import { piiInText } from '@cio/utils/scrybe';
+   import { scrybeApi } from './api';
+   import { fileToPages, detect, cover, toBlob, coveredFile, type Box as RawBox } from './ocr';
+-  import { KINDS, BUREAUS, REASONS, buildLetter, type DisputeKind, type DisputeItem } from './letters';
++  import {
++    KINDS,
++    BUREAUS,
++    REASONS,
++    buildLetters,
++    emptyItem,
++    last4Of,
++    todayText,
++    type BuiltLetter,
++    type DisputeKind,
++    type DisputeItem,
++    type LetterItem
++  } from './letters';
++  import DisputeFinder from './dispute-finder.svelte';
++  import type { Match } from './situations';
+ 
+   type Box = RawBox & { on: boolean };
+   type View = { image: string; width: number; height: number; boxes: Box[] };
+@@ -252,60 +266,70 @@
+   }
+ 
+   // ---------- Step 2: dispute letter ----------
++  // Everything typed here stays on this page. Only company, last 4, reason and short detail are saved.
+   let kind: DisputeKind = $state('bureau');
+-  let bureau = $state('Equifax');
+-  let company = $state('');
++  let letterDate = $state(todayText());
+   let fullName = $state('');
+   let address = $state('');
+-  let items: DisputeItem[] = $state([{ creditor: '', last4: '', reason: REASONS[0], detail: '' }]);
++  let items: LetterItem[] = $state([emptyItem()]);
+   let chosen: string[] = $state([]);
+   let logIt = $state(true);
+-  let letter = $state('');
++  let letters: BuiltLetter[] = $state([]);
+   let creating = $state(false);
+   let letterMsg = $state('');
+ 
+-  const recipient = $derived(kind === 'company' ? company : (BUREAUS.find((b) => b.name === bureau)?.address ?? ''));
++  const byBureau = $derived(kind === 'bureau' || kind === 'identity-theft');
+   const enclosures = $derived([
+     ...locals.map((l) => ({ key: `local:${l.key}`, name: l.name, note: 'on this device' })),
+     ...saved.map((s) => ({ key: s.id, name: s.name, note: 'saved' }))
+   ]);
++  const toggleBureau = (it: LetterItem, b: string) =>
++    (it.bureaus = it.bureaus.includes(b) ? it.bureaus.filter((x) => x !== b) : [...it.bureaus, b]);
+ 
+   async function createLetter() {
+     letterMsg = '';
+     const list = items.filter((i) => i.creditor.trim());
+     if (!list.length) {
+-      letterMsg = 'Add at least one item with the company name.';
++      letterMsg = 'Add at least one account with the company name.';
+       return;
+     }
+-    const companyName = kind === 'company' ? company.split('\n')[0].trim() : bureau;
+-    for (const t of [companyName, ...list.flatMap((i) => [i.creditor, i.detail])]) {
++    if (byBureau && list.some((i) => !i.bureaus.length)) {
++      letterMsg = 'Check at least one bureau for each account.';
++      return;
++    }
++    for (const t of list.flatMap((i) => [i.creditor, i.detail])) {
+       const bad = piiInText(t);
+       if (bad.length) {
+-        letterMsg = `Please remove ${bad.join(', ')} from the form. Only the last 4 digits of an account are needed.`;
++        letterMsg = `Please remove ${bad.join(', ')} from the company or detail box. Put the account number in its own field.`;
+         return;
+       }
+     }
++    const built = buildLetters({
++      kind,
++      date: letterDate,
++      fullName,
++      address,
++      items: list,
++      enclosures: enclosures.filter((e) => chosen.includes(e.key)).map((e) => e.name)
++    });
+     creating = true;
+     try {
++      // Saved: no full account numbers, addresses, amounts or names.
+       await scrybeApi('/disputes', {
+         method: 'POST',
+         body: JSON.stringify({
+           kind,
+-          recipient: companyName || 'Company',
+-          items: list,
++          recipient: built
++            .map((l) => l.to)
++            .join(', ')
++            .slice(0, 160),
++          items: list.map((i) => ({ creditor: i.creditor, last4: last4Of(i), reason: i.reason, detail: i.detail })),
+           documentIds: chosen.filter((c) => !c.startsWith('local:')),
+           logMilestone: logIt
+         })
+       });
+-      letter = buildLetter({
+-        kind,
+-        recipient,
+-        fullName,
+-        address,
+-        items: list,
+-        enclosures: enclosures.filter((e) => chosen.includes(e.key)).map((e) => e.name)
+-      });
+-      letterMsg = logIt ? 'Letter ready. "Disputed an error" was added to your Credit Journey.' : 'Letter ready.';
++      letters = built;
++      letterMsg = `${built.length} letter(s) ready${logIt ? '. "Disputed an error" was added to your Credit Journey.' : '.'}`;
+       await loadDisputes();
+     } catch (err) {
+       letterMsg = (err as Error).message;
+@@ -314,18 +338,33 @@
+     }
+   }
+ 
+-  function printLetter() {
++  function printLetters(list: BuiltLetter[]) {
+     const w = window.open('', '_blank');
+     if (!w) return;
+-    const esc = letter.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+-    w.document.write(
+-      `<title>Dispute letter</title><pre style="white-space:pre-wrap;font:12pt/1.5 Georgia,serif;max-width:6.5in;margin:1in auto">${esc}</pre>`
+-    );
++    const esc = (t: string) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;');
++    const pages = list
++      .map(
++        (l, i) =>
++          `<pre style="white-space:pre-wrap;font:12pt/1.5 Georgia,serif;max-width:6.5in;margin:1in auto;${i ? 'page-break-before:always' : ''}">${esc(l.text)}</pre>`
++      )
++      .join('');
++    w.document.write(`<title>Dispute letters</title>${pages}`);
+     w.document.close();
+     w.focus();
+     w.print();
+   }
+ 
++  let step2: HTMLElement | undefined = $state();
++  let fromFinder = $state('');
++  function applyMatch(m: Match) {
++    if (!m.letter) return;
++    kind = m.letter.kind;
++    items[0] = { ...items[0], reason: m.letter.reason };
++    fromFinder = m.title;
++    letters = [];
++    step2?.scrollIntoView({ behavior: 'smooth', block: 'start' });
++  }
++
+   type Dispute = { id: string; kind: DisputeKind; recipient: string; items: DisputeItem[]; createdAt: string };
+   let disputes: Dispute[] = $state([]);
+   async function loadDisputes() {
+@@ -346,6 +385,8 @@
+ </script>
+ 
+ <div class="max-w-5xl space-y-6">
++  <DisputeFinder onUse={applyMatch} />
++
+   <!-- Step 1 -->
+   <Card.Root>
+     <Card.Header>
+@@ -490,6 +531,7 @@
+   </Card.Root>
+ 
+   <!-- Step 2 -->
++  <div bind:this={step2}></div>
+   <Card.Root>
+     <Card.Header>
+       <Card.Title>Step 2. Write your dispute letter</Card.Title>
+@@ -499,6 +541,11 @@
+       </Card.Description>
+     </Card.Header>
+     <Card.Content class="space-y-5">
++      {#if fromFinder}
++        <p class="text-sm">
++          Set up from your answers: <b>{fromFinder}</b>. Fill in each account below.
++        </p>
++      {/if}
+       <div class="rounded-md border p-4 text-sm" style="border-color:var(--primary)">
+         <p class="font-semibold">Every letter made here is a starting point.</p>
+         <p class="mt-1">
+@@ -507,7 +554,7 @@
+         </p>
+       </div>
+ 
+-      <div class="grid gap-3 md:grid-cols-3">
++      <div class="grid gap-3 md:grid-cols-2 lg:grid-cols-4">
+         {#each KINDS as k (k.value)}
+           <button
+             class="rounded-md border p-3 text-left text-sm"
+@@ -520,66 +567,99 @@
+         {/each}
+       </div>
+ 
+-      <div class="grid gap-4 md:grid-cols-2">
+-        <div class="space-y-2">
+-          <span class="text-sm font-medium">Send to</span>
+-          {#if kind === 'company'}
+-            <textarea
+-              class={field}
+-              rows="4"
+-              placeholder="Company name&#10;Dispute address&#10;City, State ZIP"
+-              bind:value={company}
+-            ></textarea>
+-            <p class="text-muted-foreground text-xs">
+-              Use the dispute address on your credit report or the company's statement.
+-            </p>
+-          {:else}
+-            <select class={field} bind:value={bureau}>
+-              {#each BUREAUS as b (b.name)}<option value={b.name}>{b.name}</option>{/each}
+-            </select>
+-            <pre class="text-muted-foreground text-xs">{recipient}</pre>
+-            <p class="text-muted-foreground text-xs">
+-              Double-check the address on the bureau's website before mailing.
+-            </p>
+-          {/if}
++      <div class="grid gap-4 md:grid-cols-3">
++        <div class="space-y-1">
++          <span class="text-sm font-medium">Letter date</span>
++          <Input bind:value={letterDate} />
+         </div>
+-        <div class="space-y-2">
+-          <span class="text-sm font-medium">Your info (printed on the letter only)</span>
+-          <Input placeholder="Full name" bind:value={fullName} />
+-          <textarea class={field} rows="2" placeholder="Street address&#10;City, State ZIP" bind:value={address}
+-          ></textarea>
++        <div class="space-y-1">
++          <span class="text-sm font-medium">Your full name</span>
++          <Input placeholder="Leave blank to write by hand" bind:value={fullName} />
++        </div>
++        <div class="space-y-1">
++          <span class="text-sm font-medium">Your mailing address</span>
++          <textarea class={field} rows="2" placeholder="Street&#10;City, State ZIP" bind:value={address}></textarea>
+         </div>
+       </div>
++      <p class="text-muted-foreground -mt-3 text-xs">
++        Anything you leave blank prints as a line to fill in by hand. Nothing in this step leaves this page except the
++        company name, last 4 digits and reason.
++      </p>
+ 
+-      <div class="space-y-2">
+-        <span class="text-sm font-medium">What is wrong</span>
++      <div class="space-y-3">
++        <span class="text-sm font-medium">Accounts to dispute ({items.length})</span>
+         {#each items as it, i (i)}
+-          <div class="grid gap-2 rounded-md border p-3 md:grid-cols-[1.4fr_.6fr_1.4fr_auto]">
+-            <Input placeholder="Company on the report" bind:value={it.creditor} />
+-            <Input placeholder="Last 4 of acct" maxlength={4} bind:value={it.last4} />
+-            <select class={field} bind:value={it.reason}>
+-              {#each REASONS as r (r)}<option value={r}>{r}</option>{/each}
+-            </select>
+-            <Button variant="ghost" size="sm" onclick={() => items.splice(i, 1)} disabled={items.length === 1}
+-              >Remove</Button
+-            >
+-            <div class="md:col-span-4">
+-              <Input
+-                placeholder="What it should say (optional), e.g. Balance should be $0. Paid in full March 2025."
+-                bind:value={it.detail}
+-              />
++          <div class="space-y-3 rounded-md border p-4">
++            <div class="flex items-center justify-between">
++              <span class="text-sm font-semibold">Account {i + 1}</span>
++              <Button variant="ghost" size="sm" onclick={() => items.splice(i, 1)} disabled={items.length === 1}
++                >Remove</Button
++              >
++            </div>
++            <div class="grid gap-3 md:grid-cols-2">
++              <label class="space-y-1 text-xs">
++                <span class="text-muted-foreground">{kind === 'collector' ? 'Collector' : 'Lender or company'}</span>
++                <Input placeholder="Company on the report" bind:value={it.creditor} />
++              </label>
++              <label class="space-y-1 text-xs">
++                <span class="text-muted-foreground">Account number (printed only, never saved)</span>
++                <Input placeholder="Leave blank to write by hand" bind:value={it.accountNumber} />
++              </label>
++              <label class="space-y-1 text-xs">
++                <span class="text-muted-foreground">What is wrong</span>
++                <select class={field} bind:value={it.reason}>
++                  {#each REASONS as r (r)}<option value={r}>{r}</option>{/each}
++                </select>
++              </label>
++              <div class="grid grid-cols-2 gap-2">
++                <label class="space-y-1 text-xs">
++                  <span class="text-muted-foreground">Amount shown</span>
++                  <Input placeholder="$" bind:value={it.amountReported} />
++                </label>
++                <label class="space-y-1 text-xs">
++                  <span class="text-muted-foreground">Correct amount</span>
++                  <Input placeholder="$" bind:value={it.amountCorrect} />
++                </label>
++              </div>
++              {#if byBureau}
++                <div class="space-y-1 text-xs md:col-span-2">
++                  <span class="text-muted-foreground">Which bureaus show it? Each one gets its own letter.</span>
++                  <div class="flex flex-wrap gap-4 text-sm">
++                    {#each BUREAUS as b (b.name)}
++                      <label class="flex items-center gap-2">
++                        <input
++                          type="checkbox"
++                          checked={it.bureaus.includes(b.name)}
++                          onchange={() => toggleBureau(it, b.name)}
++                        />
++                        {b.name}
++                      </label>
++                    {/each}
++                  </div>
++                </div>
++              {:else}
++                <label class="space-y-1 text-xs md:col-span-2">
++                  <span class="text-muted-foreground"
++                    >Their dispute mailing address (on the report or their letter)</span
++                  >
++                  <textarea
++                    class={field}
++                    rows="2"
++                    placeholder="Street or P.O. Box&#10;City, State ZIP"
++                    bind:value={it.creditorAddress}
++                  ></textarea>
++                </label>
++              {/if}
++              <label class="space-y-1 text-xs md:col-span-2">
++                <span class="text-muted-foreground">What it should say (optional)</span>
++                <Input placeholder="e.g. Balance should be $0. Paid in full March 2025." bind:value={it.detail} />
++              </label>
+             </div>
+           </div>
+         {/each}
+-        <Button
+-          variant="outline"
+-          size="sm"
+-          onclick={() => items.push({ creditor: '', last4: '', reason: REASONS[0], detail: '' })}
+-          disabled={items.length >= 12}>Add another item</Button
++        <Button variant="outline" size="sm" onclick={() => items.push(emptyItem())} disabled={items.length >= 12}
++          >Add another account</Button
+         >
+-        <p class="text-muted-foreground text-xs">
+-          Never type a full account number, Social Security number, phone or email here. The form will stop you.
+-        </p>
+       </div>
+ 
+       <div class="space-y-2">
+@@ -604,20 +684,28 @@
+         onclick={createLetter}
+         disabled={creating}
+       >
+-        {creating ? 'Writing...' : 'Create my letter'}
++        {creating ? 'Writing...' : 'Create my letters'}
+       </button>
+       {#if letterMsg}<p class="text-sm">{letterMsg}</p>{/if}
+ 
+-      {#if letter}
+-        <div class="space-y-3">
+-          <textarea class="{field} font-serif" rows="26" bind:value={letter}></textarea>
+-          <div class="flex flex-wrap gap-2">
+-            <Button onclick={printLetter}>Print or save as PDF</Button>
+-            <Button variant="outline" onclick={() => navigator.clipboard.writeText(letter)}>Copy text</Button>
+-          </div>
++      {#if letters.length}
++        <div class="space-y-4">
++          {#if letters.length > 1}
++            <Button onclick={() => printLetters(letters)}>Print all {letters.length} letters</Button>
++          {/if}
++          {#each letters as l, i (i)}
++            <div class="space-y-2">
++              <div class="text-sm font-semibold">Letter {i + 1} of {letters.length}: to {l.to}</div>
++              <textarea class="{field} font-serif" rows="22" bind:value={l.text}></textarea>
++              <div class="flex flex-wrap gap-2">
++                <Button variant="outline" onclick={() => printLetters([l])}>Print or save as PDF</Button>
++                <Button variant="outline" onclick={() => navigator.clipboard.writeText(l.text)}>Copy text</Button>
++              </div>
++            </div>
++          {/each}
+           <p class="text-muted-foreground text-xs">
+-            This letter is a starting point. Have a professional review it before you mail it. Send it by certified mail
+-            with return receipt, and keep copies of everything.
++            These letters are a starting point. Have a professional review them before you mail them. Send each by
++            certified mail with return receipt, and keep copies of everything.
+           </p>
+         </div>
+       {/if}
+diff --git a/apps/dashboard/src/lib/features/scrybe/letters.ts b/apps/dashboard/src/lib/features/scrybe/letters.ts
+index 5a2b3c9..578641d 100644
+--- a/apps/dashboard/src/lib/features/scrybe/letters.ts
++++ b/apps/dashboard/src/lib/features/scrybe/letters.ts
+@@ -3,7 +3,7 @@
+ // (consumer.ftc.gov: "Disputing Errors on Your Credit Reports" and IdentityTheft.gov).
+ // This is general information, not legal advice.
+ 
+-export type DisputeKind = 'bureau' | 'identity-theft' | 'company';
++export type DisputeKind = 'bureau' | 'identity-theft' | 'company' | 'collector';
+ export type DisputeItem = { creditor: string; last4: string; reason: string; detail: string };
+ 
+ export const KINDS: { value: DisputeKind; label: string; help: string }[] = [
+@@ -21,6 +21,11 @@ export const KINDS: { value: DisputeKind; label: string; help: string }[] = [
+     value: 'company',
+     label: 'Dispute with the company that reported it',
+     help: 'Write to the lender or collector that sent the wrong information. They must investigate and tell the bureaus.'
++  },
++  {
++    value: 'collector',
++    label: 'Dispute a debt with a collector',
++    help: 'Ask a debt collector to prove the debt, correct it, or stop contacting you. Best sent within 30 days of their first notice.'
+   }
+ ];
+ 
+@@ -39,104 +44,197 @@ export const REASONS = [
+   'Too old to be reported (over 7 years)',
+   'Paid or settled but not shown that way',
+   'Result of identity theft',
++  'Wrong personal information',
++  'Inquiry I did not authorize',
++  'Public record is wrong',
++  'Item was removed but came back',
++  'This debt is not mine',
++  'Need proof this debt is mine',
++  'Wrong amount',
++  'Debt was discharged in bankruptcy',
++  'Stop contacting me',
+   'Other'
+ ];
+ 
++/** One disputed account as typed on the page. Only creditor, last 4, reason and detail are ever saved. */
++export type LetterItem = DisputeItem & {
++  accountNumber: string; // full number, printed on the letter only, never sent
++  bureaus: string[]; // which bureaus show it (bureau and identity theft letters)
++  creditorAddress: string; // lender or collector mailing address (company and collector letters)
++  amountReported: string;
++  amountCorrect: string;
++};
++
++export const emptyItem = (): LetterItem => ({
++  creditor: '',
++  last4: '',
++  reason: REASONS[0],
++  detail: '',
++  accountNumber: '',
++  bureaus: BUREAUS.map((b) => b.name),
++  creditorAddress: '',
++  amountReported: '',
++  amountCorrect: ''
++});
++
++/** The last 4 digits we keep, from the full number if they typed one. */
++export const last4Of = (it: LetterItem) => (it.accountNumber.replace(/\D/g, '').slice(-4) || it.last4).slice(-4);
++
+ export type LetterInput = {
+   kind: DisputeKind;
+-  recipient: string; // name + address block
++  date: string;
+   fullName: string;
+   address: string;
+-  items: DisputeItem[];
++  items: LetterItem[];
+   enclosures: string[]; // covered document names
+ };
+ 
+-const today = () => new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
++export type BuiltLetter = { to: string; text: string };
++
++const BLANK = '______________________________';
++const blank = (v: string, w = BLANK) => v.trim() || w;
++export const todayText = () =>
++  new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
+ 
+-function itemLines(items: DisputeItem[]) {
++const AMOUNT_REASONS = ['Wrong balance or credit limit', 'Wrong amount', 'Paid or settled but not shown that way'];
++
++function itemLines(items: LetterItem[]) {
+   return items
+     .map((it, i) => {
+-      const acct = it.last4 ? `, account ending in ${it.last4}` : '';
++      const lines = [
++        `${i + 1}. Company: ${blank(it.creditor)}`,
++        `   Account number: ${blank(it.accountNumber, it.last4 ? `ending in ${it.last4}` : BLANK)}`
++      ];
++      if (it.amountReported.trim() || it.amountCorrect.trim() || AMOUNT_REASONS.includes(it.reason)) {
++        lines.push(
++          `   Amount shown: ${blank(it.amountReported, '$__________')}    Correct amount: ${blank(it.amountCorrect, '$__________')}`
++        );
++      }
+       const extra = it.detail.trim() ? ` ${it.detail.trim().replace(/\.?$/, '.')}` : '';
+-      return `${i + 1}. ${it.creditor}${acct}\n   Problem: ${it.reason}.${extra}`;
++      lines.push(`   Problem: ${it.reason}.${extra}`);
++      return lines.join('\n');
+     })
+     .join('\n\n');
+ }
+ 
+-export function buildLetter(d: LetterInput) {
+-  const name = d.fullName.trim() || '[Your full name]';
+-  const addr = d.address.trim() || '[Your street address]\n[City, State ZIP]';
+-  const docs = d.enclosures.map((e) => `- ${e} (personal numbers covered)`);
+-
+-  let subject = '';
+-  let opening = '';
+-  let ask = '';
+-  let encl: string[] = [];
+-
+-  if (d.kind === 'bureau') {
+-    subject = 'Re: Dispute of inaccurate information in my credit file';
+-    opening =
+-      'I am writing to dispute the information listed below, which appears in my credit file. Each item is inaccurate or incomplete. ' +
+-      'Under section 611 of the Fair Credit Reporting Act (15 U.S.C. 1681i), I am asking you to investigate these items and to correct or delete them.';
+-    ask =
+-      'Please finish your investigation within 30 days, as the law requires. Send me the results in writing, and if anything changes, ' +
+-      'a free copy of my updated credit report.';
+-    encl = ['- A copy of my credit report with the disputed items circled', ...docs];
+-  } else if (d.kind === 'identity-theft') {
+-    subject = 'Re: Request to block information resulting from identity theft';
+-    opening =
+-      'I am a victim of identity theft. The information listed below appears in my credit file because of that theft. ' +
+-      'It does not relate to any transaction that I made or approved. Under section 605B of the Fair Credit Reporting Act (15 U.S.C. 1681c-2), ' +
+-      'I am asking you to block this information from my credit file.';
+-    ask =
+-      'Please block these items within four business days of receiving this letter, notify the companies that furnished the information, ' +
+-      'and confirm in writing that the block is in place.';
+-    encl = [
+-      '- A copy of my Identity Theft Report (from IdentityTheft.gov or a police report)',
+-      '- Proof of my identity',
+-      '- A copy of my credit report with the items circled',
+-      ...docs
+-    ];
+-  } else {
+-    subject = 'Re: Dispute of information you reported about me';
+-    opening =
++function wording(kind: DisputeKind, items: LetterItem[], docs: string[]) {
++  if (kind === 'bureau')
++    return {
++      subject: 'Re: Dispute of inaccurate information in my credit file',
++      opening:
++        'I am writing to dispute the information listed below, which appears in my credit file. Each item is inaccurate or incomplete. ' +
++        'Under section 611 of the Fair Credit Reporting Act (15 U.S.C. 1681i), I am asking you to investigate these items and to correct or delete them.',
++      ask:
++        'Please finish your investigation within 30 days, as the law requires. Send me the results in writing, and if anything changes, ' +
++        'a free copy of my updated credit report.',
++      encl: ['- A copy of my credit report with the disputed items circled', ...docs]
++    };
++  if (kind === 'identity-theft')
++    return {
++      subject: 'Re: Request to block information resulting from identity theft',
++      opening:
++        'I am a victim of identity theft. The information listed below appears in my credit file because of that theft. ' +
++        'It does not relate to any transaction that I made or approved. Under section 605B of the Fair Credit Reporting Act (15 U.S.C. 1681c-2), ' +
++        'I am asking you to block this information from my credit file.',
++      ask:
++        'Please block these items within four business days of receiving this letter, notify the companies that furnished the information, ' +
++        'and confirm in writing that the block is in place.',
++      encl: [
++        '- A copy of my Identity Theft Report (from IdentityTheft.gov or a police report)',
++        '- Proof of my identity',
++        '- A copy of my credit report with the items circled',
++        ...docs
++      ]
++    };
++  if (kind === 'collector') {
++    const stop = items.some((i) => i.reason === 'Stop contacting me');
++    return {
++      subject: 'Re: Dispute of debt and request for proof',
++      opening:
++        'I am writing about the debt your company is trying to collect, listed below. I dispute this debt. ' +
++        'Under section 809(b) of the Fair Debt Collection Practices Act (15 U.S.C. 1692g(b)), please stop collection until you send me ' +
++        'proof of the debt, including the name of the original creditor, the amount and how it was figured, and proof that you have the right to collect it.',
++      ask:
++        'If you have reported this debt to a credit bureau, please tell them that I dispute it. ' +
++        (stop
++          ? 'Under section 805(c) of the Act (15 U.S.C. 1692c(c)), I am also asking you to stop contacting me about this debt.'
++          : 'Please contact me only in writing at the address above.'),
++      encl: docs.length ? docs : ['- Copies of documents that support my dispute']
++    };
++  }
++  return {
++    subject: 'Re: Dispute of information you reported about me',
++    opening:
+       'I am writing to dispute information your company reported about me to one or more credit reporting companies. ' +
+       'The items listed below are inaccurate or incomplete. Under section 623 of the Fair Credit Reporting Act (15 U.S.C. 1681s-2), ' +
+-      'I am asking you to investigate, correct the information, and notify every credit reporting company you sent it to.';
+-    ask =
++      'I am asking you to investigate, correct the information, and notify every credit reporting company you sent it to.',
++    ask:
+       'Please send me the results of your investigation in writing. If you find the information is wrong, please confirm that you have ' +
+-      'told each credit reporting company to correct it.';
+-    encl = docs.length ? docs : ['- Copies of documents that support my dispute'];
+-  }
++      'told each credit reporting company to correct it.',
++    encl: docs.length ? docs : ['- Copies of documents that support my dispute']
++  };
++}
+ 
+-  return [
+-    today(),
+-    '',
+-    name,
+-    addr,
+-    '',
+-    d.recipient.trim() || '[Company name and address]',
+-    '',
+-    subject,
+-    '',
+-    'To whom it may concern:',
+-    '',
+-    opening,
+-    '',
+-    itemLines(d.items),
+-    '',
+-    ask,
+-    '',
+-    'Enclosed:',
+-    ...encl,
+-    '',
+-    'For identification (write in by hand before mailing):',
+-    'Date of birth: ____________________    Social Security number: ____________________',
+-    '',
+-    'Sincerely,',
+-    '',
+-    '',
+-    '______________________________',
+-    name
+-  ].join('\n');
++/**
++ * Build one letter per recipient: one per bureau (with only the items that bureau shows),
++ * or one per company (bureau and collector letters go to that company's address).
++ * Anything left empty prints as a blank line to fill in by hand.
++ */
++export function buildLetters(d: LetterInput): BuiltLetter[] {
++  const items = d.items.filter((i) => i.creditor.trim() || i.accountNumber.trim());
++  const groups: { to: string; address: string; items: LetterItem[] }[] = [];
++  if (d.kind === 'bureau' || d.kind === 'identity-theft') {
++    for (const b of BUREAUS) {
++      const mine = items.filter((i) => i.bureaus.includes(b.name));
++      if (mine.length) groups.push({ to: b.name, address: b.address, items: mine });
++    }
++  } else {
++    for (const it of items) {
++      const key = it.creditor.trim().toLowerCase() || `#${groups.length}`;
++      const g = groups.find((x) => x.to.toLowerCase() === key);
++      if (g) g.items.push(it);
++      else
++        groups.push({
++          to: it.creditor.trim() || 'Company',
++          address: `${blank(it.creditor)}\n${blank(it.creditorAddress, `${BLANK}\n${BLANK}`)}`,
++          items: [it]
++        });
++    }
++  }
++  const docs = d.enclosures.map((e) => `- ${e} (personal numbers covered)`);
++  const name = blank(d.fullName);
++  return groups.map((g) => {
++    const w = wording(d.kind, g.items, docs);
++    const text = [
++      blank(d.date, todayText()),
++      '',
++      name,
++      blank(d.address, `${BLANK} (street)\n${BLANK} (city, state, ZIP)`),
++      '',
++      g.address,
++      '',
++      w.subject,
++      '',
++      'To whom it may concern:',
++      '',
++      w.opening,
++      '',
++      itemLines(g.items),
++      '',
++      w.ask,
++      '',
++      'Enclosed:',
++      ...w.encl,
++      '',
++      'For identification (write in by hand before mailing):',
++      `Date of birth: ${BLANK}    Social Security number: ${BLANK}`,
++      '',
++      'Sincerely,',
++      '',
++      '',
++      BLANK,
++      name
++    ].join('\n');
++    return { to: g.to, text };
++  });
+ }
+diff --git a/apps/dashboard/src/lib/features/scrybe/situations.ts b/apps/dashboard/src/lib/features/scrybe/situations.ts
+new file mode 100644
+index 0000000..c0401fa
+--- /dev/null
++++ b/apps/dashboard/src/lib/features/scrybe/situations.ts
+@@ -0,0 +1,591 @@
++// "Find your dispute": simple questions that narrow a situation down to the most likely
++// CFPB complaint category, the law that usually applies, and the best letter to start with.
++//
++// CFPB wording comes from the CFPB public complaint database (product, issue, sub-issue),
++// consumerfinance.gov/data-research/consumer-complaints, pulled Nov 2026.
++// Law references are plain-language summaries, not legal advice.
++// Runs entirely in the browser. Nothing a person picks here is sent or saved.
++
++import type { DisputeKind } from './letters';
++
++export type Law = { cite: string; plain: string };
++export type Match = {
++  id: string;
++  title: string;
++  cfpb: { product: string; issue: string; subIssue?: string };
++  laws: Law[];
++  steps: string[];
++  letter?: { kind: DisputeKind; reason: string };
++  urgent?: string;
++};
++export type Question = { id: string; ask: string; help?: string; options: { label: string; next: string }[] };
++
++const CR = 'Credit reporting or other personal consumer reports';
++const DC = 'Debt collection';
++
++const L = {
++  fcra611: {
++    cite: 'FCRA section 611 (15 U.S.C. 1681i)',
++    plain:
++      'A credit bureau must investigate your dispute, usually within 30 days, and fix or remove what it cannot verify.'
++  },
++  fcra623: {
++    cite: 'FCRA section 623 (15 U.S.C. 1681s-2)',
++    plain:
++      'The company that reported the information must investigate when you dispute it and correct it with every bureau.'
++  },
++  fcra605b: {
++    cite: 'FCRA section 605B (15 U.S.C. 1681c-2)',
++    plain:
++      'With an Identity Theft Report, a bureau must block information that came from identity theft, usually within 4 business days.'
++  },
++  fcra605: {
++    cite: 'FCRA section 605 (15 U.S.C. 1681c)',
++    plain: 'Most negative items must come off after 7 years. Most bankruptcies come off after 10.'
++  },
++  fcra604: {
++    cite: 'FCRA section 604 (15 U.S.C. 1681b)',
++    plain: 'A company needs a legal reason (like your application) to pull your report.'
++  },
++  fcra605a: {
++    cite: 'FCRA section 605A (15 U.S.C. 1681c-1)',
++    plain: 'You can place a free fraud alert and a free security freeze with each bureau.'
++  },
++  fcra612: {
++    cite: 'FCRA section 612 (15 U.S.C. 1681j)',
++    plain: 'You can get free credit reports from each bureau at AnnualCreditReport.com.'
++  },
++  fdcpa809: {
++    cite: 'FDCPA section 809 (15 U.S.C. 1692g)',
++    plain: 'If you dispute a debt in writing, the collector must stop collecting until it sends you proof of the debt.'
++  },
++  fdcpa805c: {
++    cite: 'FDCPA section 805(c) (15 U.S.C. 1692c(c))',
++    plain:
++      'If you tell a collector in writing to stop contacting you, it must stop, except to confirm or to say what it will do next.'
++  },
++  fdcpa805: {
++    cite: 'FDCPA section 805 (15 U.S.C. 1692c)',
++    plain:
++      'Collectors cannot call before 8am or after 9pm, and generally cannot discuss your debt with your employer, family or others.'
++  },
++  fdcpa806: {
++    cite: 'FDCPA section 806 (15 U.S.C. 1692d)',
++    plain: 'Collectors cannot harass you, including repeated calls meant to annoy or abusive language.'
++  },
++  fdcpa807: {
++    cite: 'FDCPA section 807 (15 U.S.C. 1692e)',
++    plain:
++      'Collectors cannot lie about the amount, threaten action they cannot take, or report information they know is false.'
++  },
++  fdcpa808: {
++    cite: 'FDCPA section 808 (15 U.S.C. 1692f)',
++    plain: 'Collectors cannot collect amounts that are not allowed by the original agreement or by law.'
++  }
++};
++
++export const START = 'start';
++
++export const QUESTIONS: Record<string, Question> = {
++  start: {
++    id: 'start',
++    ask: "What's going on?",
++    help: 'Pick the one that fits best. You can go back anytime.',
++    options: [
++      { label: 'Something on my credit report is wrong', next: 'report' },
++      { label: 'A debt collector is contacting me', next: 'collector' },
++      { label: 'I think someone used my identity', next: 'identity' },
++      { label: 'I already disputed and it was not fixed', next: 'followup' },
++      { label: "I can't get my report, or I want to lock my credit", next: 'access' }
++    ]
++  },
++  report: {
++    id: 'report',
++    ask: 'What looks wrong on your report?',
++    options: [
++      { label: "An account I don't recognize", next: 'report-unknown' },
++      { label: 'Balance, credit limit or dates are wrong', next: 'm:account-info' },
++      { label: 'Shows late payments or a status that is wrong', next: 'm:status' },
++      { label: "I paid or settled it but it doesn't show that", next: 'm:paid' },
++      { label: 'The same account is listed more than once', next: 'm:duplicate' },
++      { label: 'Something very old is still there (7+ years)', next: 'm:old' },
++      { label: 'My name, address or other personal info is wrong', next: 'm:personal' },
++      { label: "A hard inquiry I didn't approve", next: 'report-inquiry' },
++      { label: 'A judgment, lien or bankruptcy record is wrong', next: 'm:public' }
++    ]
++  },
++  'report-unknown': {
++    id: 'report-unknown',
++    ask: 'Do you think someone opened it using your information?',
++    options: [
++      { label: 'Yes, I think it is identity theft', next: 'm:idtheft-account' },
++      { label: "No, I think it's a mistake or someone else's account", next: 'm:not-mine' },
++      { label: "I'm not sure", next: 'm:not-mine' }
++    ]
++  },
++  'report-inquiry': {
++    id: 'report-inquiry',
++    ask: 'Did someone apply for credit in your name?',
++    options: [
++      { label: 'Yes, or I think so', next: 'm:idtheft-account' },
++      { label: 'No, a company pulled it without asking me', next: 'm:inquiry' },
++      { label: "I'm not sure", next: 'm:inquiry' }
++    ]
++  },
++  collector: {
++    id: 'collector',
++    ask: "What's the problem with the collector?",
++    options: [
++      { label: "The debt isn't mine", next: 'm:debt-not-mine' },
++      { label: 'The debt came from identity theft', next: 'm:idtheft-debt' },
++      { label: 'I already paid or settled it', next: 'm:debt-paid' },
++      { label: 'It was wiped out in bankruptcy', next: 'm:debt-bankruptcy' },
++      { label: 'The amount is wrong', next: 'm:wrong-amount' },
++      { label: "They haven't proven the debt or sent the details", next: 'm:validation' },
++      { label: 'Too many calls, calls at bad times, or abusive language', next: 'm:harassment' },
++      { label: 'They keep contacting me after I said stop', next: 'm:stop' },
++      { label: 'They contacted my job, family or others about it', next: 'm:third-party' },
++      { label: 'They threatened to sue, or sued me', next: 'collector-legal' },
++      { label: 'They are threatening to hurt my credit', next: 'm:credit-threat' }
++    ]
++  },
++  'collector-legal': {
++    id: 'collector-legal',
++    ask: 'Have you been served court papers?',
++    options: [
++      { label: 'Yes, I have court papers', next: 'm:sued' },
++      { label: 'No, they only threatened', next: 'm:threat-sue' }
++    ]
++  },
++  identity: {
++    id: 'identity',
++    ask: 'What happened?',
++    options: [
++      { label: "Accounts or debts I didn't open", next: 'm:idtheft-account' },
++      { label: 'A collector is chasing a debt from the theft', next: 'm:idtheft-debt' },
++      { label: "Inquiries I don't recognize", next: 'm:idtheft-account' },
++      { label: 'I want to stop it from happening again', next: 'm:freeze' }
++    ]
++  },
++  followup: {
++    id: 'followup',
++    ask: 'What happened after you disputed?',
++    options: [
++      { label: 'They said it was verified, but it is still wrong', next: 'm:not-fixed' },
++      { label: 'It has been more than 30 days with no answer', next: 'm:late' },
++      { label: 'I never got the results', next: 'm:no-results' },
++      { label: 'The error was removed but came back', next: 'm:reappeared' }
++    ]
++  },
++  access: {
++    id: 'access',
++    ask: 'What do you need?',
++    options: [
++      { label: "I can't get my free credit report", next: 'm:get-report' },
++      { label: 'Freeze my credit or add a fraud alert', next: 'm:freeze' }
++    ]
++  }
++};
++
++const proLine =
++  'Bring your letter and documents to legal aid or a nonprofit credit counselor to review before you send.';
++
++export const MATCHES: Record<string, Match> = {
++  'not-mine': {
++    id: 'not-mine',
++    title: 'An account on your report is not yours',
++    cfpb: {
++      product: CR,
++      issue: 'Incorrect information on your report',
++      subIssue: 'Information belongs to someone else'
++    },
++    laws: [L.fcra611, L.fcra623],
++    steps: [
++      'Get your free reports and circle the account on each one that shows it.',
++      'Send a dispute letter to each bureau showing it.',
++      'You can also write to the company that reported it.',
++      proLine
++    ],
++    letter: { kind: 'bureau', reason: 'This account is not mine' }
++  },
++  'account-info': {
++    id: 'account-info',
++    title: 'Account details are wrong',
++    cfpb: { product: CR, issue: 'Incorrect information on your report', subIssue: 'Account information incorrect' },
++    laws: [L.fcra611, L.fcra623],
++    steps: [
++      'Find a statement or letter that shows the right balance, limit or date.',
++      'Cover your private info on it in Step 1, then enclose it.',
++      'Send the dispute to each bureau that shows the error.',
++      proLine
++    ],
++    letter: { kind: 'bureau', reason: 'Wrong balance or credit limit' }
++  },
++  status: {
++    id: 'status',
++    title: 'Payment history or account status is wrong',
++    cfpb: { product: CR, issue: 'Incorrect information on your report', subIssue: 'Account status incorrect' },
++    laws: [L.fcra611, L.fcra623],
++    steps: [
++      'Gather proof: bank records or statements showing on-time payments, or a closure letter.',
++      'Dispute with each bureau that shows it, and with the company that reported it.',
++      proLine
++    ],
++    letter: { kind: 'bureau', reason: 'Wrong payment status or late payment' }
++  },
++  paid: {
++    id: 'paid',
++    title: 'A paid or settled account is not shown that way',
++    cfpb: { product: CR, issue: 'Incorrect information on your report', subIssue: 'Account status incorrect' },
++    laws: [L.fcra611, L.fcra623],
++    steps: [
++      'Find your payoff or settlement letter, or the payment receipt.',
++      'Cover your private info on it in Step 1, then enclose it.',
++      'Dispute with each bureau, and ask the company to update it.',
++      proLine
++    ],
++    letter: { kind: 'bureau', reason: 'Paid or settled but not shown that way' }
++  },
++  duplicate: {
++    id: 'duplicate',
++    title: 'The same account is listed more than once',
++    cfpb: { product: CR, issue: 'Incorrect information on your report', subIssue: 'Account information incorrect' },
++    laws: [L.fcra611],
++    steps: ['Circle both listings on your report.', 'Ask the bureau to remove the duplicate.', proLine],
++    letter: { kind: 'bureau', reason: 'Listed more than once' }
++  },
++  old: {
++    id: 'old',
++    title: 'An old item should have come off',
++    cfpb: {
++      product: CR,
++      issue: 'Incorrect information on your report',
++      subIssue: 'Old information reappears or never goes away'
++    },
++    laws: [L.fcra605, L.fcra611],
++    steps: [
++      'Find the date of first delinquency (when you first fell behind) on the report.',
++      'If it is more than 7 years ago (10 for most bankruptcies), dispute it as too old.',
++      proLine
++    ],
++    letter: { kind: 'bureau', reason: 'Too old to be reported (over 7 years)' }
++  },
++  personal: {
++    id: 'personal',
++    title: 'Your personal information is wrong',
++    cfpb: { product: CR, issue: 'Incorrect information on your report', subIssue: 'Personal information incorrect' },
++    laws: [L.fcra611],
++    steps: [
++      'Wrong names or addresses can be a sign of mixed files or identity theft.',
++      'Ask the bureau to correct it. Enclose a covered copy of your ID or a bill showing your address.',
++      proLine
++    ],
++    letter: { kind: 'bureau', reason: 'Wrong personal information' }
++  },
++  inquiry: {
++    id: 'inquiry',
++    title: "A hard inquiry you didn't approve",
++    cfpb: {
++      product: CR,
++      issue: 'Improper use of your report',
++      subIssue: "Credit inquiries on your report that you don't recognize"
++    },
++    laws: [L.fcra604, L.fcra611],
++    steps: [
++      'Ask the bureau to remove the inquiry and to tell you who requested your report.',
++      'If you think it was identity theft, choose that path instead to get a stronger block.',
++      proLine
++    ],
++    letter: { kind: 'bureau', reason: 'Inquiry I did not authorize' }
++  },
++  public: {
++    id: 'public',
++    title: 'A public record is wrong',
++    cfpb: {
++      product: CR,
++      issue: 'Incorrect information on your report',
++      subIssue: 'Public record information inaccurate'
++    },
++    laws: [L.fcra611],
++    steps: [
++      'Get the court record that shows the correct status (for example, satisfied, vacated or dismissed).',
++      'Enclose a covered copy with your dispute.',
++      proLine
++    ],
++    letter: { kind: 'bureau', reason: 'Public record is wrong' }
++  },
++  'idtheft-account': {
++    id: 'idtheft-account',
++    title: 'Accounts or inquiries from identity theft',
++    cfpb: {
++      product: CR,
++      issue: 'Incorrect information on your report',
++      subIssue: 'Information belongs to someone else'
++    },
++    laws: [L.fcra605b, L.fcra605a],
++    steps: [
++      'Report it at IdentityTheft.gov to get your free Identity Theft Report.',
++      'Place a fraud alert or freeze with the bureaus.',
++      'Send the identity theft block letter to each bureau with your report attached.',
++      proLine
++    ],
++    letter: { kind: 'identity-theft', reason: 'Result of identity theft' }
++  },
++  'idtheft-debt': {
++    id: 'idtheft-debt',
++    title: 'A collector is chasing a debt from identity theft',
++    cfpb: { product: DC, issue: 'Attempts to collect debt not owed', subIssue: 'Debt was result of identity theft' },
++    laws: [L.fdcpa809, L.fcra605b],
++    steps: [
++      'Get your Identity Theft Report at IdentityTheft.gov.',
++      'Send the collector a dispute letter, and send the block letter to the bureaus if it is on your report.',
++      "Don't agree to pay or confirm the debt is yours.",
++      proLine
++    ],
++    letter: { kind: 'collector', reason: 'Result of identity theft' }
++  },
++  'debt-not-mine': {
++    id: 'debt-not-mine',
++    title: 'A collector is asking about a debt that is not yours',
++    cfpb: { product: DC, issue: 'Attempts to collect debt not owed', subIssue: 'Debt is not yours' },
++    laws: [L.fdcpa809, L.fdcpa807],
++    steps: [
++      'Send a written dispute, ideally within 30 days of their first notice.',
++      "Don't agree to pay or confirm the debt is yours on the phone.",
++      'If it is on your credit report, dispute it with the bureaus too.',
++      proLine
++    ],
++    letter: { kind: 'collector', reason: 'This debt is not mine' }
++  },
++  'debt-paid': {
++    id: 'debt-paid',
++    title: 'A collector is asking about a debt you already paid',
++    cfpb: { product: DC, issue: 'Attempts to collect debt not owed', subIssue: 'Debt was paid' },
++    laws: [L.fdcpa807, L.fdcpa809],
++    steps: ['Find your payment proof or settlement letter and enclose a covered copy.', 'Dispute in writing.', proLine],
++    letter: { kind: 'collector', reason: 'Paid or settled but not shown that way' }
++  },
++  'debt-bankruptcy': {
++    id: 'debt-bankruptcy',
++    title: 'A collector is asking about a debt wiped out in bankruptcy',
++    cfpb: {
++      product: DC,
++      issue: 'Attempts to collect debt not owed',
++      subIssue: 'Debt was already discharged in bankruptcy and is no longer owed'
++    },
++    laws: [L.fdcpa807],
++    steps: [
++      'Find your discharge order and enclose a covered copy.',
++      'Dispute in writing, and talk to the attorney who handled your bankruptcy or legal aid.',
++      proLine
++    ],
++    letter: { kind: 'collector', reason: 'Debt was discharged in bankruptcy' }
++  },
++  'wrong-amount': {
++    id: 'wrong-amount',
++    title: 'A collector is asking for the wrong amount',
++    cfpb: { product: DC, issue: 'False statements or representation', subIssue: 'Attempted to collect wrong amount' },
++    laws: [L.fdcpa807, L.fdcpa808, L.fdcpa809],
++    steps: [
++      'Ask for a breakdown of how they got the amount.',
++      'Dispute in writing and enclose any proof you have.',
++      proLine
++    ],
++    letter: { kind: 'collector', reason: 'Wrong amount' }
++  },
++  validation: {
++    id: 'validation',
++    title: "A collector hasn't proven the debt",
++    cfpb: {
++      product: DC,
++      issue: 'Written notification about debt',
++      subIssue: "Didn't receive enough information to verify debt"
++    },
++    laws: [L.fdcpa809],
++    steps: [
++      'Send a written request for proof of the debt, ideally within 30 days of their first notice.',
++      'They must stop collecting until they send it.',
++      proLine
++    ],
++    letter: { kind: 'collector', reason: 'Need proof this debt is mine' }
++  },
++  harassment: {
++    id: 'harassment',
++    title: 'A collector is harassing you',
++    cfpb: { product: DC, issue: 'Communication tactics', subIssue: 'Frequent or repeated calls' },
++    laws: [L.fdcpa806, L.fdcpa805],
++    steps: [
++      'Keep a log: date, time, number, what was said.',
++      'Send a letter telling them to stop contacting you, or to contact you only in writing.',
++      'You can file a CFPB complaint with your log.',
++      proLine
++    ],
++    letter: { kind: 'collector', reason: 'Stop contacting me' }
++  },
++  stop: {
++    id: 'stop',
++    title: 'A collector keeps contacting you after you said stop',
++    cfpb: {
++      product: DC,
++      issue: 'Communication tactics',
++      subIssue: 'You told them to stop contacting you, but they keep trying'
++    },
++    laws: [L.fdcpa805c],
++    steps: [
++      'A phone request is not enough. Put it in writing and send it by certified mail.',
++      'If they keep going after your letter, file a CFPB complaint.',
++      proLine
++    ],
++    letter: { kind: 'collector', reason: 'Stop contacting me' }
++  },
++  'third-party': {
++    id: 'third-party',
++    title: 'A collector talked to others about your debt',
++    cfpb: {
++      product: DC,
++      issue: 'Threatened to contact someone or share information improperly',
++      subIssue: 'Talked to a third-party about your debt'
++    },
++    laws: [L.fdcpa805],
++    steps: ['Write down who they contacted and when.', 'Send a letter telling them to stop.', proLine],
++    letter: { kind: 'collector', reason: 'Stop contacting me' }
++  },
++  'credit-threat': {
++    id: 'credit-threat',
++    title: 'A collector is threatening your credit',
++    cfpb: {
++      product: DC,
++      issue: 'Took or threatened to take negative or legal action',
++      subIssue: 'Threatened or suggested your credit would be damaged'
++    },
++    laws: [L.fdcpa807, L.fdcpa809],
++    steps: [
++      'If you dispute the debt, they must report it as disputed if they report it at all.',
++      'Send a written dispute and keep a copy.',
++      proLine
++    ],
++    letter: { kind: 'collector', reason: 'Need proof this debt is mine' }
++  },
++  'threat-sue': {
++    id: 'threat-sue',
++    title: 'A collector threatened to sue you',
++    cfpb: {
++      product: DC,
++      issue: 'Took or threatened to take negative or legal action',
++      subIssue: 'Threatened to sue you for very old debt'
++    },
++    laws: [L.fdcpa807, L.fdcpa809],
++    steps: [
++      'If the debt is very old, it may be past the time limit to sue. Making a payment can sometimes restart that clock.',
++      "Don't make a payment or promise to pay before getting advice.",
++      'Ask for proof of the debt in writing.',
++      proLine
++    ],
++    letter: { kind: 'collector', reason: 'Need proof this debt is mine' }
++  },
++  sued: {
++    id: 'sued',
++    title: 'You have been sued over a debt',
++    cfpb: {
++      product: DC,
++      issue: 'Took or threatened to take negative or legal action',
++      subIssue: 'Sued you without properly notifying you of lawsuit'
++    },
++    laws: [L.fdcpa807],
++    steps: [
++      'Court papers have a short deadline to respond. In California it is usually 30 days.',
++      'Contact legal aid today. A dispute letter does not stop a lawsuit.',
++      "Don't ignore the papers."
++    ],
++    urgent: 'Time sensitive: get legal help now. A letter is not the right first step.'
++  },
++  'not-fixed': {
++    id: 'not-fixed',
++    title: 'Your dispute was "verified" but the error is still there',
++    cfpb: {
++      product: CR,
++      issue: "Problem with a company's investigation into an existing problem",
++      subIssue: 'Their investigation did not fix an error on your report'
++    },
++    laws: [L.fcra611, L.fcra623],
++    steps: [
++      'Send a second dispute with more proof, and dispute directly with the company that reported it.',
++      'Ask the bureau how it verified the item.',
++      'File a CFPB complaint at consumerfinance.gov/complaint.',
++      proLine
++    ],
++    letter: { kind: 'company', reason: 'Wrong payment status or late payment' }
++  },
++  late: {
++    id: 'late',
++    title: 'The bureau took more than 30 days',
++    cfpb: {
++      product: CR,
++      issue: "Problem with a company's investigation into an existing problem",
++      subIssue: 'Investigation took more than 30 days'
++    },
++    laws: [L.fcra611],
++    steps: [
++      'Check your certified mail receipt for the date they got your letter.',
++      'File a CFPB complaint at consumerfinance.gov/complaint.',
++      proLine
++    ]
++  },
++  'no-results': {
++    id: 'no-results',
++    title: 'You never got the results of your dispute',
++    cfpb: {
++      product: CR,
++      issue: "Problem with a company's investigation into an existing problem",
++      subIssue: 'Was not notified of investigation status or results'
++    },
++    laws: [L.fcra611],
++    steps: [
++      'Pull your free report to see if anything changed.',
++      'File a CFPB complaint if you still have no answer.',
++      proLine
++    ]
++  },
++  reappeared: {
++    id: 'reappeared',
++    title: 'A removed error came back',
++    cfpb: {
++      product: CR,
++      issue: 'Incorrect information on your report',
++      subIssue: 'Old information reappears or never goes away'
++    },
++    laws: [L.fcra611],
++    steps: [
++      'A bureau must tell you in writing within 5 business days if it puts a removed item back.',
++      'Dispute it again and enclose the earlier result letter.',
++      proLine
++    ],
++    letter: { kind: 'bureau', reason: 'Item was removed but came back' }
++  },
++  'get-report': {
++    id: 'get-report',
++    title: "You can't get your free credit report",
++    cfpb: {
++      product: CR,
++      issue: 'Unable to get your credit report or credit score',
++      subIssue: 'Problem getting your free annual credit report'
++    },
++    laws: [L.fcra612],
++    steps: [
++      'Use AnnualCreditReport.com, the official free site. Other sites may charge.',
++      'If the online check fails, request by phone or mail from the same site.',
++      'File a CFPB complaint if you still cannot get it.'
++    ]
++  },
++  freeze: {
++    id: 'freeze',
++    title: 'Lock your credit',
++    cfpb: { product: CR, issue: 'Problem with fraud alerts or security freezes' },
++    laws: [L.fcra605a],
++    steps: [
++      'Place a free security freeze with Equifax, Experian and TransUnion. Each one is separate.',
++      'Or place a fraud alert with one bureau; it tells the other two.',
++      'If a bureau will not do it, file a CFPB complaint.'
++    ]
++  }
++};
+-- 
+2.43.0
+

@@ -1,0 +1,1322 @@
+From c0e076e3782c3975c43a1f9c59b0dc939d73e2f1 Mon Sep 17 00:00:00 2001
+From: Scrybe Solutions <dev@scrybesolutions.com>
+Date: Sun, 8 Nov 2026 18:06:02 -0800
+Subject: [PATCH] Scrybe: Dispute Helper (document redaction + dispute letters)
+
+Upload a photo or PDF, review auto-detected private info, add or remove
+boxes, and save only the blacked-out copy. Generate FCRA 611, 605B and
+623 dispute letters that enclose covered documents and log the
+'Disputed an error' credit milestone.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KvbYiLx83QyswKKtxCWAHs
+---
+ apps/api/package.json                         |   6 +
+ apps/api/src/routes/scrybe/documents.ts       | 224 ++++++++
+ apps/api/src/routes/scrybe/index.ts           |   3 +
+ apps/api/src/routes/scrybe/redact.ts          | 259 ++++++++++
+ .../lib/features/scrybe/dispute-helper.svelte | 484 ++++++++++++++++++
+ .../src/lib/features/scrybe/letters.ts        | 142 +++++
+ .../features/ui/navigation/lms-navigation.ts  |   8 +-
+ .../src/lib/utils/translations/en.json        |   3 +-
+ .../routes/(app)/lms/disputes/+page.svelte    |  23 +
+ packages/utils/src/lms/lms-destinations.ts    |   8 +
+ 10 files changed, 1158 insertions(+), 2 deletions(-)
+ create mode 100644 apps/api/src/routes/scrybe/documents.ts
+ create mode 100644 apps/api/src/routes/scrybe/redact.ts
+ create mode 100644 apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
+ create mode 100644 apps/dashboard/src/lib/features/scrybe/letters.ts
+ create mode 100644 apps/dashboard/src/routes/(app)/lms/disputes/+page.svelte
+
+diff --git a/apps/api/package.json b/apps/api/package.json
+index b1741d0..aec2fea 100644
+--- a/apps/api/package.json
++++ b/apps/api/package.json
+@@ -56,8 +56,10 @@
+     "@hono/standard-validator": "^0.1.5",
+     "@hono/zod-validator": "^0.7.6",
+     "@modelcontextprotocol/sdk": "^1.27.1",
++    "@napi-rs/canvas": "0.1.65",
+     "@scalar/hono-api-reference": "^0.9.18",
+     "@sentry/node": "^10.53.1",
++    "@tesseract.js-data/eng": "1.0.0",
+     "ai": "^6.0.158",
+     "axios": "^1.4.0",
+     "css-tree": "^3.2.1",
+@@ -70,6 +72,10 @@
+     "katex": "^0.16.10",
+     "marked": "^7.0.3",
+     "nanoid": "^5.1.5",
++    "pdf-lib": "1.17.1",
++    "pdfjs-dist": "4.10.38",
++    "sharp": "0.34.5",
++    "tesseract.js": "5.1.1",
+     "tldts": "^6.1.86",
+     "turndown": "^7.2.4",
+     "zod": "^4.1.8",
+diff --git a/apps/api/src/routes/scrybe/documents.ts b/apps/api/src/routes/scrybe/documents.ts
+new file mode 100644
+index 0000000..b027f9a
+--- /dev/null
++++ b/apps/api/src/routes/scrybe/documents.ts
+@@ -0,0 +1,224 @@
++/**
++ * Scrybe Secure Documents + Dispute Helper.
++ *
++ *  POST /scrybe/documents/scan      Upload a photo or PDF. Returns page images and suggested boxes to cover.
++ *                                   The original is held in memory for 20 minutes and is never written to the database.
++ *  POST /scrybe/documents/save      Send back the boxes the person confirmed. Saves ONLY the covered copy.
++ *  GET  /scrybe/documents           Your saved (covered) documents
++ *  GET  /scrybe/documents/:id/file  Download one covered document
++ *  DELETE /scrybe/documents/:id     Remove one of your documents
++ *  GET  /scrybe/disputes            Your dispute letters
++ *  POST /scrybe/disputes            Record a dispute letter (and optionally log "Disputed an error" on the Credit Journey)
++ *
++ * Names, addresses, birthdates and SSNs typed into a letter stay in the browser. Only the letter type, who it is to,
++ * the disputed items (creditor, last 4 digits, reason) and which covered documents are enclosed are saved.
++ */
++import { randomUUID } from 'node:crypto';
++import { z } from 'zod';
++import { sql } from 'drizzle-orm';
++import { zValidator } from '@hono/zod-validator';
++import { db } from '@cio/db/drizzle';
++import { Hono } from '@api/utils/hono';
++import { authMiddleware } from '@api/middlewares/auth';
++import { orgMemberMiddleware } from '@api/middlewares/org-member';
++import { scanImage, applyBoxes, toPageImages, pagesToPdf } from './redact';
++
++const rows = <T>(r: unknown) => ((r as { rows?: T[] }).rows ?? (r as T[])) as T[];
++
++let ready: Promise<void> | null = null;
++function ensureTables() {
++  ready ??= (async () => {
++    await db.execute(sql`
++      create table if not exists scrybe_document (
++        id uuid primary key default gen_random_uuid(),
++        organization_id uuid not null,
++        profile_id uuid not null,
++        name text not null,
++        mime text not null,
++        pages int not null,
++        covered int not null,
++        data bytea not null,
++        created_at timestamptz not null default now()
++      )`);
++    await db.execute(sql`
++      create table if not exists scrybe_dispute (
++        id uuid primary key default gen_random_uuid(),
++        organization_id uuid not null,
++        profile_id uuid not null,
++        kind text not null,
++        recipient text not null,
++        items jsonb not null,
++        document_ids uuid[] not null default '{}',
++        created_at timestamptz not null default now()
++      )`);
++  })();
++  return ready;
++}
++
++// Uploads waiting for review. Originals live only here, in memory, and expire.
++type Pending = { owner: string; name: string; pages: Buffer[]; expires: number };
++const pending = new Map<string, Pending>();
++const TTL = 20 * 60_000;
++setInterval(() => {
++  const now = Date.now();
++  for (const [k, v] of pending) if (v.expires < now) pending.delete(k);
++}, 60_000).unref();
++
++const MAX_BYTES = 12 * 1024 * 1024;
++const OK_TYPES = ['application/pdf', 'image/png', 'image/jpeg', 'image/webp', 'image/heic', 'image/heif'];
++
++const ZBox = z.object({ x0: z.number(), y0: z.number(), x1: z.number(), y1: z.number() });
++const ZSave = z.object({
++  scanId: z.string().uuid(),
++  name: z.string().min(1).max(120),
++  pages: z
++    .array(z.object({ boxes: z.array(ZBox).max(300) }))
++    .min(1)
++    .max(10)
++});
++
++export const DISPUTE_KINDS = ['bureau', 'identity-theft', 'company'] as const;
++const ZDispute = z.object({
++  kind: z.enum(DISPUTE_KINDS),
++  recipient: z.string().min(2).max(160),
++  items: z
++    .array(
++      z.object({
++        creditor: z.string().min(1).max(120),
++        last4: z
++          .string()
++          .regex(/^\d{0,4}$/)
++          .default(''),
++        reason: z.string().min(1).max(120),
++        detail: z.string().max(500).default('')
++      })
++    )
++    .min(1)
++    .max(12),
++  documentIds: z.array(z.string().uuid()).max(10).default([]),
++  logMilestone: z.boolean().default(true)
++});
++
++const who = (c: { get: (k: never) => unknown; req: { header: (k: string) => string | undefined } }) => ({
++  orgId: c.req.header('cio-org-id')!,
++  userId: (c.get('user' as never) as { id: string }).id
++});
++
++export const documentsRouter = new Hono()
++  .post('/documents/scan', authMiddleware, orgMemberMiddleware, async (c) => {
++    const { userId } = who(c);
++    const body = await c.req.parseBody();
++    const file = body.file;
++    if (!(file instanceof File)) return c.json({ success: false, error: 'Choose a photo or PDF to upload' }, 400);
++    if (file.size > MAX_BYTES) return c.json({ success: false, error: 'File is over 12 MB' }, 400);
++    if (!OK_TYPES.includes(file.type))
++      return c.json({ success: false, error: 'Upload a PDF or a photo (JPG, PNG, HEIC)' }, 400);
++
++    const raw = Buffer.from(await file.arrayBuffer());
++    const images = await toPageImages(raw, file.type);
++    const out: { image: string; width: number; height: number; boxes: unknown[] }[] = [];
++    const normalized: Buffer[] = [];
++    for (const img of images) {
++      const s = await scanImage(img);
++      normalized.push(s.png);
++      out.push({
++        image: `data:image/png;base64,${s.png.toString('base64')}`,
++        width: s.width,
++        height: s.height,
++        boxes: s.boxes
++      });
++    }
++    const scanId = randomUUID();
++    pending.set(scanId, { owner: userId, name: file.name, pages: normalized, expires: Date.now() + TTL });
++    return c.json({ success: true, data: { scanId, name: file.name.replace(/\.[^.]+$/, ''), pages: out } });
++  })
++  .post('/documents/save', authMiddleware, orgMemberMiddleware, zValidator('json', ZSave), async (c) => {
++    await ensureTables();
++    const { orgId, userId } = who(c);
++    const b = c.req.valid('json');
++    const p = pending.get(b.scanId);
++    if (!p || p.owner !== userId)
++      return c.json({ success: false, error: 'This upload expired. Please upload it again.' }, 410);
++    if (b.pages.length !== p.pages.length) return c.json({ success: false, error: 'Page count does not match' }, 400);
++
++    const covered: Buffer[] = [];
++    for (let i = 0; i < p.pages.length; i++) covered.push(await applyBoxes(p.pages[i], b.pages[i].boxes));
++    const multi = covered.length > 1;
++    const data = multi ? await pagesToPdf(covered) : covered[0];
++    const mime = multi ? 'application/pdf' : 'image/png';
++    const total = b.pages.reduce((n, pg) => n + pg.boxes.length, 0);
++    pending.delete(b.scanId); // the original is gone from here on
++
++    const [doc] = rows<{ id: string }>(
++      await db.execute(sql`
++        insert into scrybe_document (organization_id, profile_id, name, mime, pages, covered, data)
++        values (${orgId}, ${userId}, ${b.name}, ${mime}, ${covered.length}, ${total}, ${data})
++        returning id`)
++    );
++    return c.json({ success: true, data: { id: doc.id, mime, pages: covered.length, covered: total } });
++  })
++  .get('/documents', authMiddleware, orgMemberMiddleware, async (c) => {
++    await ensureTables();
++    const { orgId, userId } = who(c);
++    const list = rows(
++      await db.execute(sql`
++        select id, name, mime, pages, covered, created_at as "createdAt" from scrybe_document
++        where organization_id = ${orgId} and profile_id = ${userId} order by created_at desc`)
++    );
++    return c.json({ success: true, data: list });
++  })
++  .get('/documents/:id/file', authMiddleware, orgMemberMiddleware, async (c) => {
++    await ensureTables();
++    const { orgId, userId } = who(c);
++    const [d] = rows<{ name: string; mime: string; data: Buffer }>(
++      await db.execute(sql`
++        select name, mime, data from scrybe_document
++        where id = ${c.req.param('id')} and organization_id = ${orgId} and profile_id = ${userId}`)
++    );
++    if (!d) return c.json({ success: false, error: 'Not found' }, 404);
++    const ext = d.mime === 'application/pdf' ? 'pdf' : 'png';
++    const safe = d.name.replace(/[^\w .-]/g, '').slice(0, 80) || 'document';
++    return new Response(new Uint8Array(d.data), {
++      headers: {
++        'content-type': d.mime,
++        'content-disposition': `inline; filename="${safe} (covered).${ext}"`,
++        'cache-control': 'private, no-store'
++      }
++    });
++  })
++  .delete('/documents/:id', authMiddleware, orgMemberMiddleware, async (c) => {
++    await ensureTables();
++    const { orgId, userId } = who(c);
++    await db.execute(sql`
++      delete from scrybe_document where id = ${c.req.param('id')} and organization_id = ${orgId} and profile_id = ${userId}`);
++    return c.json({ success: true, data: null });
++  })
++  .get('/disputes', authMiddleware, orgMemberMiddleware, async (c) => {
++    await ensureTables();
++    const { orgId, userId } = who(c);
++    const list = rows(
++      await db.execute(sql`
++        select id, kind, recipient, items, document_ids as "documentIds", created_at as "createdAt" from scrybe_dispute
++        where organization_id = ${orgId} and profile_id = ${userId} order by created_at desc`)
++    );
++    return c.json({ success: true, data: list });
++  })
++  .post('/disputes', authMiddleware, orgMemberMiddleware, zValidator('json', ZDispute), async (c) => {
++    await ensureTables();
++    const { orgId, userId } = who(c);
++    const b = c.req.valid('json');
++    const ids = `{${b.documentIds.join(',')}}`;
++    const [d] = rows<{ id: string }>(
++      await db.execute(sql`
++        insert into scrybe_dispute (organization_id, profile_id, kind, recipient, items, document_ids)
++        values (${orgId}, ${userId}, ${b.kind}, ${b.recipient}, ${JSON.stringify(b.items)}::jsonb, ${ids}::uuid[])
++        returning id`)
++    );
++    if (b.logMilestone) {
++      const note = `${b.items.length} item(s) to ${b.recipient}`;
++      await db.execute(sql`
++        insert into scrybe_credit_milestone (organization_id, profile_id, kind, note)
++        values (${orgId}, ${userId}, 'Disputed an error', ${note})`);
++    }
++    return c.json({ success: true, data: { id: d.id } });
++  });
+diff --git a/apps/api/src/routes/scrybe/index.ts b/apps/api/src/routes/scrybe/index.ts
+index 8f7040f..1dfcd38 100644
+--- a/apps/api/src/routes/scrybe/index.ts
++++ b/apps/api/src/routes/scrybe/index.ts
+@@ -8,6 +8,7 @@
+  *  GET  /scrybe/impact          Admin: funder-ready numbers for the whole academy
+  *  POST /scrybe/wix/:siteName/enroll?key=...  Wix "Send HTTP request" -> course invite email
+  *  /scrybe/wix-sync               Admin: outgoing events to a Wix automation (see wix-sync.ts)
++ *  /scrybe/documents, /scrybe/disputes  Secure Documents + Dispute Helper (see documents.ts)
+  *
+  * Data model for credit tracking follows the goal -> progress note -> report
+  * pattern from KoNote (MIT, github.com/LogicalOutcomes/konote).
+@@ -22,6 +23,7 @@ import { orgMemberMiddleware } from '@api/middlewares/org-member';
+ import { orgAdminMiddleware } from '@api/middlewares/org-admin';
+ import { createStudentInvite } from '@api/services/course/invite';
+ import { startWixSync, wixSyncRouter } from './wix-sync';
++import { documentsRouter } from './documents';
+ 
+ startWixSync();
+ 
+@@ -91,6 +93,7 @@ const ZWixEnroll = z.object({
+ 
+ export const scrybeRouter = new Hono()
+   .route('/wix-sync', wixSyncRouter)
++  .route('/', documentsRouter)
+   .get('/directory', authMiddleware, orgMemberMiddleware, async (c) => {
+     await ensureTables();
+     const orgId = c.req.header('cio-org-id')!;
+diff --git a/apps/api/src/routes/scrybe/redact.ts b/apps/api/src/routes/scrybe/redact.ts
+new file mode 100644
+index 0000000..5ea1d0c
+--- /dev/null
++++ b/apps/api/src/routes/scrybe/redact.ts
+@@ -0,0 +1,259 @@
++/**
++ * Scrybe document redaction: OCR a page, find sensitive values, cover them with solid boxes.
++ * Solid fills (not blur) so the hidden text cannot be recovered. Only the redacted copy leaves this module.
++ *
++ * Images (jpg/png/webp/heic via sharp) -> redacted PNG.  PDFs -> each page rendered, redacted, rebuilt as an image-only PDF
++ * (so no hidden text layer survives).
++ */
++import { createRequire } from 'node:module';
++import path from 'node:path';
++import sharp from 'sharp';
++import { createWorker, type Worker } from 'tesseract.js';
++import { PDFDocument } from 'pdf-lib';
++
++const require = createRequire(import.meta.url);
++
++export type Finding = { type: string; page: number };
++
++type Word = { text: string; bbox: { x0: number; y0: number; x1: number; y1: number } };
++type Line = { words: Word[] };
++
++let workerP: Promise<Worker> | null = null;
++function getWorker() {
++  workerP ??= (async () => {
++    const langPath = path.join(path.dirname(require.resolve('@tesseract.js-data/eng/package.json')), '4.0.0_best_int');
++    return createWorker('eng', 1, { langPath, gzip: true, cacheMethod: 'none' });
++  })();
++  return workerP;
++}
++
++const luhn = (digits: string) => {
++  let sum = 0;
++  for (let i = 0; i < digits.length; i++) {
++    let n = Number(digits[digits.length - 1 - i]);
++    if (i % 2) n = n * 2 > 9 ? n * 2 - 9 : n * 2;
++    sum += n;
++  }
++  return sum % 10 === 0;
++};
++
++// Pattern rules run on each OCR line. Each returns [start, end) character spans to cover.
++const RULES: { type: string; test: (line: string) => [number, number][] }[] = [
++  { type: 'SSN', test: (l) => spans(l, /\b\d{3}[- ]\d{2}[- ]\d{4}\b|\b(?<=SSN\D{0,6})\d{9}\b/gi) },
++  {
++    type: 'Card number',
++    test: (l) => spans(l, /\b(?:\d[ -]?){13,19}\b/g).filter(([a, b]) => luhn(l.slice(a, b).replace(/\D/g, '')))
++  },
++  // Card numbers often OCR as four groups of four; also catch anything after a card/account style label
++  { type: 'Card number', test: (l) => spans(l, /\b\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{1,4}\b/g) },
++  {
++    type: 'Account number',
++    test: (l) => {
++      const m = l.match(/\b(card|acct|account|routing|policy|member id|member #|loan)\b[^:#]*[:#]\s*/i);
++      return m ? [[m.index! + m[0].length, l.length]] : [];
++    }
++  },
++  { type: 'Email', test: (l) => spans(l, /[\w.+-]+@[\w-]+\.[\w.]+/g) },
++  { type: 'Phone', test: (l) => spans(l, /(?:\(\d{3}\)\s?|\b\d{3}[-. ])\d{3}[-. ]\d{4}\b/g) },
++  { type: 'ID number', test: (l) => spans(l, /\b[A-Z]\d{7,8}\b/g) },
++  { type: 'Account number', test: (l) => spans(l, /\b\d{6,}\b/g) },
++  {
++    type: 'Birthdate',
++    test: (l) => (/birth|dob|born/i.test(l) ? spans(l, /\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b/g) : [])
++  },
++  // Labeled fields: cover everything after the label
++  {
++    type: 'Name or address',
++    test: (l) => {
++      const m = l.match(/^\s*(name|full name|address|street|mailing address|patient|member name)\s*[:#]\s*/i);
++      return m ? [[m[0].length, l.length]] : [];
++    }
++  }
++];
++
++function spans(line: string, re: RegExp): [number, number][] {
++  const out: [number, number][] = [];
++  for (const m of line.matchAll(re)) out.push([m.index!, m.index! + m[0].length]);
++  return out;
++}
++
++export type Box = { x0: number; y0: number; x1: number; y1: number; type: string };
++
++/** Scan one image: returns a normalized PNG plus suggested boxes (nothing is covered yet). */
++export async function scanImage(input: Buffer) {
++  const { data: png, info } = await sharp(input, { failOn: 'none' })
++    .rotate()
++    .resize({ width: 2000, height: 2600, fit: 'inside', withoutEnlargement: true })
++    .flatten({ background: '#ffffff' })
++    .png()
++    .toBuffer({ resolveWithObject: true });
++  const worker = await getWorker();
++  const { data } = await worker.recognize(png, {}, { blocks: true });
++  const boxes: Box[] = [];
++  const lines: Line[] = (data.blocks ?? []).flatMap((b) => b.paragraphs.flatMap((p) => p.lines as unknown as Line[]));
++  for (const line of lines) {
++    let text = '';
++    const starts: number[] = [];
++    for (const w of line.words) {
++      starts.push(text.length ? text.length + 1 : 0);
++      text += (text.length ? ' ' : '') + w.text;
++    }
++    for (const rule of RULES) {
++      for (const [a, b] of rule.test(text)) {
++        const hit = line.words.filter((w, i) => starts[i] < b && starts[i] + w.text.length > a);
++        if (!hit.length) continue;
++        boxes.push({
++          type: rule.type,
++          x0: Math.min(...hit.map((w) => w.bbox.x0)) - 6,
++          y0: Math.min(...hit.map((w) => w.bbox.y0)) - 6,
++          x1: Math.max(...hit.map((w) => w.bbox.x1)) + 6,
++          y1: Math.max(...hit.map((w) => w.bbox.y1)) + 6
++        });
++      }
++    }
++  }
++  // Drop boxes fully inside another box
++  const kept = boxes.filter(
++    (b, i) =>
++      !boxes.some(
++        (o, j) =>
++          j !== i &&
++          o.x0 <= b.x0 &&
++          o.y0 <= b.y0 &&
++          o.x1 >= b.x1 &&
++          o.y1 >= b.y1 &&
++          (j < i || o.x1 - o.x0 > b.x1 - b.x0)
++      )
++  );
++  return { png, width: info.width, height: info.height, boxes: kept };
++}
++
++/** Burn solid black boxes into a PNG. */
++export async function applyBoxes(png: Buffer, boxes: Omit<Box, 'type'>[]) {
++  const meta = await sharp(png).metadata();
++  const W = meta.width ?? 0;
++  const H = meta.height ?? 0;
++  const overlays = boxes
++    .map((b) => {
++      const left = Math.max(0, Math.round(b.x0));
++      const top = Math.max(0, Math.round(b.y0));
++      const width = Math.min(W - left, Math.round(b.x1 - b.x0));
++      const height = Math.min(H - top, Math.round(b.y1 - b.y0));
++      return { left, top, width, height };
++    })
++    .filter((b) => b.width > 0 && b.height > 0)
++    .map((b) => ({
++      input: { create: { width: b.width, height: b.height, channels: 3 as const, background: { r: 0, g: 0, b: 0 } } },
++      left: b.left,
++      top: b.top
++    }));
++  return overlays.length ? sharp(png).composite(overlays).png().toBuffer() : png;
++}
++
++/** Turn an upload (image or PDF) into page images, max 10 pages. */
++export async function toPageImages(input: Buffer, mime: string): Promise<Buffer[]> {
++  if (mime !== 'application/pdf') return [input];
++  const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
++  const { createCanvas } = await import('@napi-rs/canvas');
++  const doc = await pdfjs.getDocument({ data: new Uint8Array(input), isEvalSupported: false }).promise;
++  const out: Buffer[] = [];
++  for (let n = 1; n <= Math.min(doc.numPages, 10); n++) {
++    const page = await doc.getPage(n);
++    const viewport = page.getViewport({ scale: 2 });
++    const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
++    const ctx = canvas.getContext('2d');
++    ctx.fillStyle = 'white';
++    ctx.fillRect(0, 0, canvas.width, canvas.height);
++    await page.render({ canvasContext: ctx as never, viewport }).promise;
++    out.push(canvas.toBuffer('image/png'));
++  }
++  return out;
++}
++
++/** Build an image-only PDF from redacted page PNGs (no hidden text layer). */
++export async function pagesToPdf(pages: Buffer[]) {
++  const pdf = await PDFDocument.create();
++  for (const png of pages) {
++    const img = await pdf.embedPng(png);
++    const w = img.width / 2;
++    const h = img.height / 2;
++    pdf.addPage([w, h]).drawImage(img, { x: 0, y: 0, width: w, height: h });
++  }
++  return Buffer.from(await pdf.save());
++}
++
++/** Redact one image buffer. Returns PNG bytes and what was found. */
++export async function redactImage(input: Buffer, page = 1) {
++  const img = sharp(input, { failOn: 'none' }).rotate();
++  const { data: png, info } = await img.png().toBuffer({ resolveWithObject: true });
++  const worker = await getWorker();
++  const { data } = await worker.recognize(png, {}, { blocks: true });
++
++  const boxes: Word['bbox'][] = [];
++  const findings: Finding[] = [];
++  const lines: Line[] = (data.blocks ?? []).flatMap((b) => b.paragraphs.flatMap((p) => p.lines as unknown as Line[]));
++  for (const line of lines) {
++    // Rebuild the line text and remember where each word starts
++    let text = '';
++    const starts: number[] = [];
++    for (const w of line.words) {
++      starts.push(text.length ? text.length + 1 : 0);
++      text += (text.length ? ' ' : '') + w.text;
++    }
++    for (const rule of RULES) {
++      for (const [a, b] of rule.test(text)) {
++        findings.push({ type: rule.type, page });
++        line.words.forEach((w, i) => {
++          const ws = starts[i];
++          const we = ws + w.text.length;
++          if (ws < b && we > a) boxes.push(w.bbox);
++        });
++      }
++    }
++  }
++
++  const pad = 6;
++  const overlays = boxes.map((b) => ({
++    input: {
++      create: {
++        width: Math.max(1, b.x1 - b.x0 + pad * 2),
++        height: Math.max(1, b.y1 - b.y0 + pad * 2),
++        channels: 3 as const,
++        background: { r: 0, g: 0, b: 0 }
++      }
++    },
++    left: Math.max(0, b.x0 - pad),
++    top: Math.max(0, b.y0 - pad)
++  }));
++  const out = overlays.length ? await sharp(png).composite(overlays).png().toBuffer() : png;
++  // De-duplicate finding types per page for the summary
++  const uniq = [...new Map(findings.map((f) => [`${f.page}:${f.type}`, f])).values()];
++  return { png: out, width: info.width, height: info.height, findings: uniq, boxes: boxes.length };
++}
++
++/** Render each PDF page to an image, redact it, and rebuild an image-only PDF. */
++export async function redactPdf(input: Buffer) {
++  const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
++  const { createCanvas } = await import('@napi-rs/canvas');
++  const doc = await pdfjs.getDocument({ data: new Uint8Array(input), isEvalSupported: false }).promise;
++  const outPdf = await PDFDocument.create();
++  const findings: Finding[] = [];
++  let boxes = 0;
++  const pages = Math.min(doc.numPages, 25);
++  for (let n = 1; n <= pages; n++) {
++    const page = await doc.getPage(n);
++    const viewport = page.getViewport({ scale: 2 });
++    const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
++    const ctx = canvas.getContext('2d');
++    ctx.fillStyle = 'white';
++    ctx.fillRect(0, 0, canvas.width, canvas.height);
++    await page.render({ canvasContext: ctx as never, viewport }).promise;
++    const r = await redactImage(canvas.toBuffer('image/png'), n);
++    findings.push(...r.findings);
++    boxes += r.boxes;
++    const embedded = await outPdf.embedPng(r.png);
++    const p = outPdf.addPage([viewport.width / 2, viewport.height / 2]);
++    p.drawImage(embedded, { x: 0, y: 0, width: viewport.width / 2, height: viewport.height / 2 });
++  }
++  return { pdf: Buffer.from(await outPdf.save()), findings, boxes, pages };
++}
+diff --git a/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte b/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
+new file mode 100644
+index 0000000..92a787b
+--- /dev/null
++++ b/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
+@@ -0,0 +1,484 @@
++<script lang="ts">
++  import * as Card from '@cio/ui/base/card';
++  import { Button } from '@cio/ui/base/button';
++  import { Input } from '@cio/ui/base/input';
++  import { get } from 'svelte/store';
++  import { currentOrg } from '$lib/utils/store/org';
++  import { getRequestBaseUrl } from '$lib/utils/services/api';
++  import { scrybeApi } from './api';
++  import { KINDS, BUREAUS, REASONS, buildLetter, type DisputeKind, type DisputeItem } from './letters';
++
++  type Box = { x0: number; y0: number; x1: number; y1: number; type: string; on: boolean };
++  type Page = { image: string; width: number; height: number; boxes: Box[] };
++  type Doc = { id: string; name: string; mime: string; pages: number; covered: number; createdAt: string };
++
++  // ---------- Step 1: cover private info ----------
++  let scanId = $state('');
++  let docName = $state('');
++  let pages: Page[] = $state([]);
++  let scanning = $state(false);
++  let saving = $state(false);
++  let drawMode = $state(true);
++  let msg = $state('');
++  let draft: { page: number; x: number; y: number; x2: number; y2: number } | null = $state(null);
++
++  const field = 'w-full rounded-md border bg-transparent px-3 py-2 text-sm';
++
++  async function upload(e: Event) {
++    const f = (e.target as HTMLInputElement).files?.[0];
++    if (!f) return;
++    scanning = true;
++    msg = '';
++    pages = [];
++    try {
++      const fd = new FormData();
++      fd.append('file', f);
++      const res = await fetch(`${getRequestBaseUrl()}/scrybe/documents/scan`, {
++        method: 'POST',
++        body: fd,
++        credentials: 'include',
++        headers: { 'cio-org-id': get(currentOrg)?.id ?? '' }
++      });
++      const body = await res.json();
++      if (!res.ok || !body.success) throw new Error(body.error ?? 'Upload failed');
++      scanId = body.data.scanId;
++      docName = body.data.name;
++      pages = body.data.pages.map((p: Page) => ({ ...p, boxes: p.boxes.map((b) => ({ ...b, on: true })) }));
++    } catch (err) {
++      msg = (err as Error).message;
++    } finally {
++      scanning = false;
++      (e.target as HTMLInputElement).value = '';
++    }
++  }
++
++  function point(ev: PointerEvent, svg: SVGSVGElement, p: Page) {
++    const r = svg.getBoundingClientRect();
++    return { x: ((ev.clientX - r.left) / r.width) * p.width, y: ((ev.clientY - r.top) / r.height) * p.height };
++  }
++  function down(ev: PointerEvent, i: number) {
++    if (!drawMode || (ev.target as Element).tagName === 'rect') return;
++    const svg = ev.currentTarget as SVGSVGElement;
++    svg.setPointerCapture(ev.pointerId);
++    const { x, y } = point(ev, svg, pages[i]);
++    draft = { page: i, x, y, x2: x, y2: y };
++  }
++  function move(ev: PointerEvent, i: number) {
++    if (!draft || draft.page !== i) return;
++    const { x, y } = point(ev, ev.currentTarget as SVGSVGElement, pages[i]);
++    draft.x2 = x;
++    draft.y2 = y;
++  }
++  function up() {
++    if (!draft) return;
++    const d = draft;
++    draft = null;
++    const b = {
++      x0: Math.min(d.x, d.x2),
++      y0: Math.min(d.y, d.y2),
++      x1: Math.max(d.x, d.x2),
++      y1: Math.max(d.y, d.y2)
++    };
++    if (b.x1 - b.x0 < 8 || b.y1 - b.y0 < 8) return;
++    pages[d.page].boxes.push({ ...b, type: 'Added by you', on: true });
++  }
++
++  const onCount = $derived(pages.reduce((n, p) => n + p.boxes.filter((b) => b.on).length, 0));
++  const found = $derived(pages.reduce((n, p) => n + p.boxes.filter((b) => b.type !== 'Added by you').length, 0));
++
++  async function save() {
++    saving = true;
++    msg = '';
++    try {
++      const r = await scrybeApi<{ id: string; covered: number }>('/documents/save', {
++        method: 'POST',
++        body: JSON.stringify({
++          scanId,
++          name: docName.trim() || 'Document',
++          pages: pages.map((p) => ({
++            boxes: p.boxes.filter((b) => b.on).map(({ x0, y0, x1, y1 }) => ({ x0, y0, x1, y1 }))
++          }))
++        })
++      });
++      msg = `Saved with ${r.covered} spot(s) blacked out. The original was not kept.`;
++      pages = [];
++      scanId = '';
++      await loadDocs();
++      chosen = [...chosen, r.id];
++    } catch (err) {
++      msg = (err as Error).message;
++    } finally {
++      saving = false;
++    }
++  }
++
++  // ---------- Saved documents ----------
++  let docs: Doc[] = $state([]);
++  async function loadDocs() {
++    docs = await scrybeApi<Doc[]>('/documents');
++  }
++  async function view(d: Doc) {
++    const res = await fetch(`${getRequestBaseUrl()}/scrybe/documents/${d.id}/file`, {
++      credentials: 'include',
++      headers: { 'cio-org-id': get(currentOrg)?.id ?? '' }
++    });
++    const url = URL.createObjectURL(await res.blob());
++    window.open(url, '_blank');
++  }
++  async function remove(d: Doc) {
++    if (!confirm(`Remove "${d.name}"?`)) return;
++    await scrybeApi(`/documents/${d.id}`, { method: 'DELETE' });
++    chosen = chosen.filter((c) => c !== d.id);
++    await loadDocs();
++  }
++
++  // ---------- Step 2: dispute letter ----------
++  let kind: DisputeKind = $state('bureau');
++  let bureau = $state('Equifax');
++  let company = $state('');
++  let fullName = $state('');
++  let address = $state('');
++  let items: DisputeItem[] = $state([{ creditor: '', last4: '', reason: REASONS[0], detail: '' }]);
++  let chosen: string[] = $state([]);
++  let logIt = $state(true);
++  let letter = $state('');
++  let creating = $state(false);
++  let letterMsg = $state('');
++
++  const recipient = $derived(kind === 'company' ? company : (BUREAUS.find((b) => b.name === bureau)?.address ?? ''));
++
++  async function createLetter() {
++    letterMsg = '';
++    const clean = items.filter((i) => i.creditor.trim());
++    if (!clean.length) {
++      letterMsg = 'Add at least one item with the company name.';
++      return;
++    }
++    creating = true;
++    try {
++      await scrybeApi('/disputes', {
++        method: 'POST',
++        body: JSON.stringify({
++          kind,
++          recipient: kind === 'company' ? company.split('\n')[0] || 'Company' : bureau,
++          items: clean,
++          documentIds: chosen,
++          logMilestone: logIt
++        })
++      });
++      letter = buildLetter({
++        kind,
++        recipient,
++        fullName,
++        address,
++        items: clean,
++        enclosures: docs.filter((d) => chosen.includes(d.id)).map((d) => d.name)
++      });
++      letterMsg = logIt ? 'Letter ready. "Disputed an error" was added to your Credit Journey.' : 'Letter ready.';
++      await loadDisputes();
++    } catch (err) {
++      letterMsg = (err as Error).message;
++    } finally {
++      creating = false;
++    }
++  }
++
++  function printLetter() {
++    const w = window.open('', '_blank');
++    if (!w) return;
++    const esc = letter.replace(/&/g, '&amp;').replace(/</g, '&lt;');
++    w.document.write(
++      `<title>Dispute letter</title><pre style="white-space:pre-wrap;font:12pt/1.5 Georgia,serif;max-width:6.5in;margin:1in auto">${esc}</pre>`
++    );
++    w.document.close();
++    w.focus();
++    w.print();
++  }
++
++  // ---------- History ----------
++  type Dispute = { id: string; kind: DisputeKind; recipient: string; items: DisputeItem[]; createdAt: string };
++  let disputes: Dispute[] = $state([]);
++  async function loadDisputes() {
++    disputes = await scrybeApi<Dispute[]>('/disputes');
++  }
++
++  let loadedFor = '';
++  $effect(() => {
++    const id = $currentOrg?.id;
++    if (id && id !== loadedFor) {
++      loadedFor = id;
++      loadDocs().catch((e) => (msg = e.message));
++      loadDisputes().catch(() => {});
++    }
++  });
++
++  const kindLabel = (k: string) => KINDS.find((x) => x.value === k)?.label ?? k;
++</script>
++
++<div class="max-w-5xl space-y-6">
++  <!-- Step 1 -->
++  <Card.Root>
++    <Card.Header>
++      <Card.Title>Step 1. Cover your private info</Card.Title>
++      <Card.Description>
++        Upload a photo or PDF (a credit report page, a bill, a collection letter). We highlight numbers and details that
++        look private. Click a highlight to keep it visible, or drag on the page to cover something we missed. Only the
++        blacked-out copy is saved.
++      </Card.Description>
++    </Card.Header>
++    <Card.Content class="space-y-4">
++      <label class="inline-flex cursor-pointer items-center gap-2 rounded-md border px-4 py-2 text-sm font-medium">
++        <input type="file" accept="application/pdf,image/*" class="hidden" onchange={upload} disabled={scanning} />
++        {scanning ? 'Reading your document...' : 'Upload a photo or PDF'}
++      </label>
++
++      {#if pages.length}
++        <div class="flex flex-wrap items-center gap-3 rounded-md border p-3 text-sm">
++          <span><b>{found}</b> possible private spots found. <b>{onCount}</b> will be blacked out.</span>
++          <label class="flex items-center gap-2"
++            ><input type="checkbox" bind:checked={drawMode} /> Drag to add boxes</label
++          >
++          <span class="flex items-center gap-1">
++            <span class="inline-block h-3 w-5" style="background:rgba(250,204,21,.45);border:2px solid #ca8a04"></span> will
++            be covered
++          </span>
++          <span class="flex items-center gap-1">
++            <span class="inline-block h-3 w-5" style="border:2px dashed #64748b"></span> left visible
++          </span>
++        </div>
++
++        {#each pages as p, i (i)}
++          <div class="relative overflow-hidden rounded-md border" style="max-width:820px">
++            <img src={p.image} alt="Page {i + 1}" class="block w-full select-none" draggable="false" />
++            <svg
++              class="absolute inset-0 h-full w-full"
++              viewBox="0 0 {p.width} {p.height}"
++              preserveAspectRatio="none"
++              style="cursor:{drawMode ? 'crosshair' : 'default'};touch-action:none"
++              role="presentation"
++              onpointerdown={(e) => down(e, i)}
++              onpointermove={(e) => move(e, i)}
++              onpointerup={up}
++            >
++              {#each p.boxes as b, j (j)}
++                <rect
++                  x={b.x0}
++                  y={b.y0}
++                  width={b.x1 - b.x0}
++                  height={b.y1 - b.y0}
++                  fill={b.on ? 'rgba(250,204,21,.45)' : 'transparent'}
++                  stroke={b.on ? '#ca8a04' : '#64748b'}
++                  stroke-width="3"
++                  stroke-dasharray={b.on ? '' : '8 6'}
++                  style="cursor:pointer"
++                  role="button"
++                  tabindex="0"
++                  onclick={() => (b.on = !b.on)}
++                  onkeydown={(e) => e.key === 'Enter' && (b.on = !b.on)}
++                >
++                  <title>{b.type}: click to {b.on ? 'leave visible' : 'cover'}</title>
++                </rect>
++              {/each}
++              {#if draft && draft.page === i}
++                <rect
++                  x={Math.min(draft.x, draft.x2)}
++                  y={Math.min(draft.y, draft.y2)}
++                  width={Math.abs(draft.x2 - draft.x)}
++                  height={Math.abs(draft.y2 - draft.y)}
++                  fill="rgba(250,204,21,.3)"
++                  stroke="#ca8a04"
++                  stroke-width="3"
++                />
++              {/if}
++            </svg>
++          </div>
++        {/each}
++
++        <div class="flex flex-wrap items-end gap-3">
++          <div class="w-72">
++            <span class="text-muted-foreground text-xs">Name this document</span>
++            <Input bind:value={docName} />
++          </div>
++          <button
++            class="rounded-md px-4 py-2 text-sm font-medium"
++            style="background:var(--primary);color:var(--primary-foreground)"
++            onclick={save}
++            disabled={saving}
++          >
++            {saving ? 'Saving...' : 'Black out and save'}
++          </button>
++          <Button variant="outline" onclick={() => ((pages = []), (scanId = ''))}>Cancel</Button>
++        </div>
++        <p class="text-muted-foreground text-xs">
++          Automatic detection can miss things, especially in blurry photos. Look over every page before you save.
++        </p>
++      {/if}
++      {#if msg}<p class="text-sm">{msg}</p>{/if}
++
++      {#if docs.length}
++        <div>
++          <h4 class="mb-2 text-sm font-semibold">Your covered documents</h4>
++          <table class="w-full text-sm">
++            <tbody>
++              {#each docs as d (d.id)}
++                <tr class="border-t">
++                  <td class="py-2">{d.name}</td>
++                  <td class="text-muted-foreground">{d.pages} page(s), {d.covered} spot(s) covered</td>
++                  <td class="text-muted-foreground">{new Date(d.createdAt).toLocaleDateString()}</td>
++                  <td class="text-right">
++                    <Button variant="ghost" size="sm" onclick={() => view(d)}>View</Button>
++                    <Button variant="ghost" size="sm" onclick={() => remove(d)}>Remove</Button>
++                  </td>
++                </tr>
++              {/each}
++            </tbody>
++          </table>
++        </div>
++      {/if}
++    </Card.Content>
++  </Card.Root>
++
++  <!-- Step 2 -->
++  <Card.Root>
++    <Card.Header>
++      <Card.Title>Step 2. Write your dispute letter</Card.Title>
++      <Card.Description>
++        Pick the kind of letter, list what is wrong, and attach your covered documents. Your name and address are used
++        only to print the letter and are not saved.
++      </Card.Description>
++    </Card.Header>
++    <Card.Content class="space-y-5">
++      <div class="grid gap-3 md:grid-cols-3">
++        {#each KINDS as k (k.value)}
++          <button
++            class="rounded-md border p-3 text-left text-sm"
++            style={kind === k.value ? 'border-color:var(--primary);box-shadow:0 0 0 1px var(--primary)' : ''}
++            onclick={() => (kind = k.value)}
++          >
++            <div class="font-semibold">{k.label}</div>
++            <div class="text-muted-foreground mt-1 text-xs">{k.help}</div>
++          </button>
++        {/each}
++      </div>
++
++      <div class="grid gap-4 md:grid-cols-2">
++        <div class="space-y-2">
++          <span class="text-sm font-medium">Send to</span>
++          {#if kind === 'company'}
++            <textarea
++              class={field}
++              rows="4"
++              placeholder="Company name&#10;Dispute address&#10;City, State ZIP"
++              bind:value={company}
++            ></textarea>
++            <p class="text-muted-foreground text-xs">
++              Use the dispute address shown on your credit report or the company's statement.
++            </p>
++          {:else}
++            <select class={field} bind:value={bureau}>
++              {#each BUREAUS as b (b.name)}<option value={b.name}>{b.name}</option>{/each}
++            </select>
++            <pre class="text-muted-foreground text-xs">{recipient}</pre>
++            <p class="text-muted-foreground text-xs">
++              Double-check the address on the bureau's website before mailing.
++            </p>
++          {/if}
++        </div>
++        <div class="space-y-2">
++          <span class="text-sm font-medium">Your info (printed on the letter, not saved)</span>
++          <Input placeholder="Full name" bind:value={fullName} />
++          <textarea class={field} rows="2" placeholder="Street address&#10;City, State ZIP" bind:value={address}
++          ></textarea>
++        </div>
++      </div>
++
++      <div class="space-y-2">
++        <span class="text-sm font-medium">What is wrong</span>
++        {#each items as it, i (i)}
++          <div class="grid gap-2 rounded-md border p-3 md:grid-cols-[1.4fr_.6fr_1.4fr_auto]">
++            <Input placeholder="Company on the report" bind:value={it.creditor} />
++            <Input placeholder="Last 4 of acct" maxlength={4} bind:value={it.last4} />
++            <select class={field} bind:value={it.reason}>
++              {#each REASONS as r (r)}<option value={r}>{r}</option>{/each}
++            </select>
++            <Button variant="ghost" size="sm" onclick={() => items.splice(i, 1)} disabled={items.length === 1}
++              >Remove</Button
++            >
++            <div class="md:col-span-4">
++              <Input
++                placeholder="What it should say (optional), e.g. Balance should be $0. Paid in full March 2025."
++                bind:value={it.detail}
++              />
++            </div>
++          </div>
++        {/each}
++        <Button
++          variant="outline"
++          size="sm"
++          onclick={() => items.push({ creditor: '', last4: '', reason: REASONS[0], detail: '' })}
++          disabled={items.length >= 12}>Add another item</Button
++        >
++      </div>
++
++      <div class="space-y-2">
++        <span class="text-sm font-medium">Enclose covered documents</span>
++        {#each docs as d (d.id)}
++          <label class="flex items-center gap-2 text-sm">
++            <input type="checkbox" value={d.id} bind:group={chosen} />
++            {d.name}
++          </label>
++        {:else}
++          <p class="text-muted-foreground text-sm">None yet. Cover a document in Step 1 to attach it.</p>
++        {/each}
++      </div>
++
++      <label class="flex items-center gap-2 text-sm">
++        <input type="checkbox" bind:checked={logIt} /> Add "Disputed an error" to my Credit Journey
++      </label>
++
++      <button
++        class="rounded-md px-4 py-2 text-sm font-medium"
++        style="background:var(--primary);color:var(--primary-foreground)"
++        onclick={createLetter}
++        disabled={creating}
++      >
++        {creating ? 'Writing...' : 'Create my letter'}
++      </button>
++      {#if letterMsg}<p class="text-sm">{letterMsg}</p>{/if}
++
++      {#if letter}
++        <div class="space-y-3">
++          <textarea class="{field} font-serif" rows="26" bind:value={letter}></textarea>
++          <div class="flex flex-wrap gap-2">
++            <Button onclick={printLetter}>Print or save as PDF</Button>
++            <Button variant="outline" onclick={() => navigator.clipboard.writeText(letter)}>Copy text</Button>
++          </div>
++          <p class="text-muted-foreground text-xs">
++            Mail it by certified mail with return receipt, and keep copies of everything you send. You can edit the
++            letter above before printing. This is general information, not legal advice.
++          </p>
++        </div>
++      {/if}
++    </Card.Content>
++  </Card.Root>
++
++  {#if disputes.length}
++    <Card.Root>
++      <Card.Header><Card.Title>Letters you have made</Card.Title></Card.Header>
++      <Card.Content>
++        <table class="w-full text-sm">
++          <tbody>
++            {#each disputes as d (d.id)}
++              <tr class="border-t">
++                <td class="py-2">{kindLabel(d.kind)}</td>
++                <td>{d.recipient}</td>
++                <td class="text-muted-foreground">{d.items.map((i) => i.creditor).join(', ')}</td>
++                <td class="text-muted-foreground">{new Date(d.createdAt).toLocaleDateString()}</td>
++              </tr>
++            {/each}
++          </tbody>
++        </table>
++      </Card.Content>
++    </Card.Root>
++  {/if}
++</div>
+diff --git a/apps/dashboard/src/lib/features/scrybe/letters.ts b/apps/dashboard/src/lib/features/scrybe/letters.ts
+new file mode 100644
+index 0000000..5a2b3c9
+--- /dev/null
++++ b/apps/dashboard/src/lib/features/scrybe/letters.ts
+@@ -0,0 +1,142 @@
++// Dispute letter templates for the Scrybe Dispute Helper.
++// Written in our own words, following the structure of the FTC's sample letters
++// (consumer.ftc.gov: "Disputing Errors on Your Credit Reports" and IdentityTheft.gov).
++// This is general information, not legal advice.
++
++export type DisputeKind = 'bureau' | 'identity-theft' | 'company';
++export type DisputeItem = { creditor: string; last4: string; reason: string; detail: string };
++
++export const KINDS: { value: DisputeKind; label: string; help: string }[] = [
++  {
++    value: 'bureau',
++    label: 'Fix an error with a credit bureau',
++    help: 'Something on your Equifax, Experian or TransUnion report is wrong. The bureau must investigate, usually within 30 days.'
++  },
++  {
++    value: 'identity-theft',
++    label: 'Block accounts from identity theft',
++    help: 'Accounts or debts that came from identity theft. Get your free Identity Theft Report at IdentityTheft.gov first and enclose it.'
++  },
++  {
++    value: 'company',
++    label: 'Dispute with the company that reported it',
++    help: 'Write to the lender or collector that sent the wrong information. They must investigate and tell the bureaus.'
++  }
++];
++
++export const BUREAUS = [
++  { name: 'Equifax', address: 'Equifax Information Services LLC\nP.O. Box 740256\nAtlanta, GA 30374' },
++  { name: 'Experian', address: 'Experian\nP.O. Box 4500\nAllen, TX 75013' },
++  { name: 'TransUnion', address: 'TransUnion LLC\nConsumer Dispute Center\nP.O. Box 2000\nChester, PA 19016' }
++];
++
++export const REASONS = [
++  'This account is not mine',
++  'Wrong balance or credit limit',
++  'Wrong payment status or late payment',
++  'Shows open but the account is closed',
++  'Listed more than once',
++  'Too old to be reported (over 7 years)',
++  'Paid or settled but not shown that way',
++  'Result of identity theft',
++  'Other'
++];
++
++export type LetterInput = {
++  kind: DisputeKind;
++  recipient: string; // name + address block
++  fullName: string;
++  address: string;
++  items: DisputeItem[];
++  enclosures: string[]; // covered document names
++};
++
++const today = () => new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
++
++function itemLines(items: DisputeItem[]) {
++  return items
++    .map((it, i) => {
++      const acct = it.last4 ? `, account ending in ${it.last4}` : '';
++      const extra = it.detail.trim() ? ` ${it.detail.trim().replace(/\.?$/, '.')}` : '';
++      return `${i + 1}. ${it.creditor}${acct}\n   Problem: ${it.reason}.${extra}`;
++    })
++    .join('\n\n');
++}
++
++export function buildLetter(d: LetterInput) {
++  const name = d.fullName.trim() || '[Your full name]';
++  const addr = d.address.trim() || '[Your street address]\n[City, State ZIP]';
++  const docs = d.enclosures.map((e) => `- ${e} (personal numbers covered)`);
++
++  let subject = '';
++  let opening = '';
++  let ask = '';
++  let encl: string[] = [];
++
++  if (d.kind === 'bureau') {
++    subject = 'Re: Dispute of inaccurate information in my credit file';
++    opening =
++      'I am writing to dispute the information listed below, which appears in my credit file. Each item is inaccurate or incomplete. ' +
++      'Under section 611 of the Fair Credit Reporting Act (15 U.S.C. 1681i), I am asking you to investigate these items and to correct or delete them.';
++    ask =
++      'Please finish your investigation within 30 days, as the law requires. Send me the results in writing, and if anything changes, ' +
++      'a free copy of my updated credit report.';
++    encl = ['- A copy of my credit report with the disputed items circled', ...docs];
++  } else if (d.kind === 'identity-theft') {
++    subject = 'Re: Request to block information resulting from identity theft';
++    opening =
++      'I am a victim of identity theft. The information listed below appears in my credit file because of that theft. ' +
++      'It does not relate to any transaction that I made or approved. Under section 605B of the Fair Credit Reporting Act (15 U.S.C. 1681c-2), ' +
++      'I am asking you to block this information from my credit file.';
++    ask =
++      'Please block these items within four business days of receiving this letter, notify the companies that furnished the information, ' +
++      'and confirm in writing that the block is in place.';
++    encl = [
++      '- A copy of my Identity Theft Report (from IdentityTheft.gov or a police report)',
++      '- Proof of my identity',
++      '- A copy of my credit report with the items circled',
++      ...docs
++    ];
++  } else {
++    subject = 'Re: Dispute of information you reported about me';
++    opening =
++      'I am writing to dispute information your company reported about me to one or more credit reporting companies. ' +
++      'The items listed below are inaccurate or incomplete. Under section 623 of the Fair Credit Reporting Act (15 U.S.C. 1681s-2), ' +
++      'I am asking you to investigate, correct the information, and notify every credit reporting company you sent it to.';
++    ask =
++      'Please send me the results of your investigation in writing. If you find the information is wrong, please confirm that you have ' +
++      'told each credit reporting company to correct it.';
++    encl = docs.length ? docs : ['- Copies of documents that support my dispute'];
++  }
++
++  return [
++    today(),
++    '',
++    name,
++    addr,
++    '',
++    d.recipient.trim() || '[Company name and address]',
++    '',
++    subject,
++    '',
++    'To whom it may concern:',
++    '',
++    opening,
++    '',
++    itemLines(d.items),
++    '',
++    ask,
++    '',
++    'Enclosed:',
++    ...encl,
++    '',
++    'For identification (write in by hand before mailing):',
++    'Date of birth: ____________________    Social Security number: ____________________',
++    '',
++    'Sincerely,',
++    '',
++    '',
++    '______________________________',
++    name
++  ].join('\n');
++}
+diff --git a/apps/dashboard/src/lib/features/ui/navigation/lms-navigation.ts b/apps/dashboard/src/lib/features/ui/navigation/lms-navigation.ts
+index 483f646..fb7d039 100644
+--- a/apps/dashboard/src/lib/features/ui/navigation/lms-navigation.ts
++++ b/apps/dashboard/src/lib/features/ui/navigation/lms-navigation.ts
+@@ -8,7 +8,8 @@ import {
+   HomeIcon,
+   SettingsIcon,
+   PeopleIcon,
+-  ChartColumnIcon
++  ChartColumnIcon,
++  ShieldCheckIcon
+ } from '@cio/ui/custom/moving-icons';
+ 
+ import type { AccountOrg } from '$features/app/types';
+@@ -68,6 +69,7 @@ export const LMS_DESTINATION_ICONS: Record<LmsDestinationKey, Component> = {
+   community: CommunityIcon,
+   directory: PeopleIcon,
+   credit: ChartColumnIcon,
++  disputes: ShieldCheckIcon,
+   settings: SettingsIcon
+ };
+ 
+@@ -115,6 +117,10 @@ const LMS_NAV_UI_META: Record<LmsDestinationKey, LmsNavUiMeta> = {
+     icon: LMS_DESTINATION_ICONS.credit,
+     matchPattern: '^/lms/credit(/.*)?$'
+   },
++  disputes: {
++    icon: LMS_DESTINATION_ICONS.disputes,
++    matchPattern: '^/lms/disputes(/.*)?$'
++  },
+   settings: {
+     icon: LMS_DESTINATION_ICONS.settings,
+     useHashUrl: true,
+diff --git a/apps/dashboard/src/lib/utils/translations/en.json b/apps/dashboard/src/lib/utils/translations/en.json
+index b77d471..2601efb 100644
+--- a/apps/dashboard/src/lib/utils/translations/en.json
++++ b/apps/dashboard/src/lib/utils/translations/en.json
+@@ -5132,7 +5132,8 @@
+     "settings": "Settings",
+     "cohorts": "Cohorts",
+     "directory": "Directory",
+-    "credit": "Credit Journey"
++    "credit": "Credit Journey",
++    "disputes": "Dispute Helper"
+   },
+   "lms": {
+     "view_landing_page": "Home"
+diff --git a/apps/dashboard/src/routes/(app)/lms/disputes/+page.svelte b/apps/dashboard/src/routes/(app)/lms/disputes/+page.svelte
+new file mode 100644
+index 0000000..d918942
+--- /dev/null
++++ b/apps/dashboard/src/routes/(app)/lms/disputes/+page.svelte
+@@ -0,0 +1,23 @@
++<script lang="ts">
++  import * as Page from '@cio/ui/base/page';
++  import DisputeHelper from '$lib/features/scrybe/dispute-helper.svelte';
++</script>
++
++<svelte:head><title>Dispute Helper - Scrybe Academy</title></svelte:head>
++
++<Page.Root class="w-full">
++  <Page.Header>
++    <Page.HeaderContent>
++      <Page.Title>Dispute Helper</Page.Title>
++      <p class="ui:text-muted-foreground text-sm">
++        Black out private details on your documents, then turn what is wrong on your credit report into a dispute
++        letter.
++      </p>
++    </Page.HeaderContent>
++  </Page.Header>
++  <Page.Body>
++    {#snippet child()}
++      <DisputeHelper />
++    {/snippet}
++  </Page.Body>
++</Page.Root>
+diff --git a/packages/utils/src/lms/lms-destinations.ts b/packages/utils/src/lms/lms-destinations.ts
+index b41a4d2..e8a7349 100644
+--- a/packages/utils/src/lms/lms-destinations.ts
++++ b/packages/utils/src/lms/lms-destinations.ts
+@@ -10,6 +10,7 @@ export const LMS_DESTINATION_KEYS = [
+   'community',
+   'directory',
+   'credit',
++  'disputes',
+   'settings'
+ ] as const;
+ 
+@@ -91,6 +92,13 @@ export const LMS_DESTINATIONS: readonly LmsDestination[] = [
+     isConditional: false,
+     unavailableReason: () => null
+   },
++  {
++    key: 'disputes',
++    path: '/lms/disputes',
++    titleKey: 'lms_navigation.disputes',
++    isConditional: false,
++    unavailableReason: () => null
++  },
+   {
+     key: 'settings',
+     path: '/lms/settings',
+-- 
+2.43.0
+

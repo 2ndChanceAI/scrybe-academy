@@ -1,0 +1,2338 @@
+From 82fec0c422a3856bb6984d0bdc9054599a9db613 Mon Sep 17 00:00:00 2001
+From: Scrybe Solutions <dev@scrybesolutions.com>
+Date: Sun, 8 Nov 2026 18:27:58 -0800
+Subject: [PATCH] Scrybe: Dispute Helper privacy hardening
+
+- Documents are read and covered in the browser; originals are never uploaded
+- Covered copy is scanned again (browser and server) before use or saving
+- Letter fields reject SSNs, full card/account numbers, emails, phones, birthdates
+- Saving is opt-in; saved copies auto-delete after 60 days
+- Starting-point notice and free Los Angeles help resources on every letter
+- OCR assets self-hosted (no outside service), copied by scripts/scrybe-ocr-assets.mjs
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KvbYiLx83QyswKKtxCWAHs
+---
+ .gitignore                                    |   3 +
+ apps/api/src/routes/scrybe/documents.ts       | 208 +++++----
+ apps/api/src/routes/scrybe/redact.ts          | 213 ++-------
+ apps/dashboard/package.json                   |   9 +-
+ apps/dashboard/scripts/scrybe-ocr-assets.mjs  |  26 ++
+ .../lib/features/scrybe/dispute-helper.svelte | 428 +++++++++++++-----
+ apps/dashboard/src/lib/features/scrybe/ocr.ts | 150 ++++++
+ packages/utils/package.json                   |   4 +
+ packages/utils/src/scrybe/index.ts            |  76 ++++
+ pnpm-lock.yaml                                | 324 +++++++++++--
+ 10 files changed, 1003 insertions(+), 438 deletions(-)
+ create mode 100644 apps/dashboard/scripts/scrybe-ocr-assets.mjs
+ create mode 100644 apps/dashboard/src/lib/features/scrybe/ocr.ts
+ create mode 100644 packages/utils/src/scrybe/index.ts
+
+diff --git a/.gitignore b/.gitignore
+index 4de3da1..7426840 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -80,3 +80,6 @@ output.css
+ /reports
+ 
+ .dev.vars
++
++# Scrybe OCR assets (copied by apps/dashboard/scripts/scrybe-ocr-assets.mjs)
++apps/dashboard/static/scrybe/ocr/
+diff --git a/apps/api/src/routes/scrybe/documents.ts b/apps/api/src/routes/scrybe/documents.ts
+index b027f9a..2b3b7b5 100644
+--- a/apps/api/src/routes/scrybe/documents.ts
++++ b/apps/api/src/routes/scrybe/documents.ts
+@@ -1,29 +1,34 @@
+ /**
+  * Scrybe Secure Documents + Dispute Helper.
+  *
+- *  POST /scrybe/documents/scan      Upload a photo or PDF. Returns page images and suggested boxes to cover.
+- *                                   The original is held in memory for 20 minutes and is never written to the database.
+- *  POST /scrybe/documents/save      Send back the boxes the person confirmed. Saves ONLY the covered copy.
+- *  GET  /scrybe/documents           Your saved (covered) documents
+- *  GET  /scrybe/documents/:id/file  Download one covered document
+- *  DELETE /scrybe/documents/:id     Remove one of your documents
+- *  GET  /scrybe/disputes            Your dispute letters
+- *  POST /scrybe/disputes            Record a dispute letter (and optionally log "Disputed an error" on the Credit Journey)
++ * Privacy design (no PII stored):
++ *  - Documents are covered in the person's browser. The original file never reaches this server.
++ *  - Saving a covered copy is optional. Before saving, the server scans the covered pages again and
++ *    refuses if anything still looks private (unless the person reviews it and confirms).
++ *  - Saved copies delete themselves after 60 days.
++ *  - Dispute records keep only: letter type, bureau or company name, company on the report, last 4 digits,
++ *    reason, short detail. Fields are refused if they contain an SSN, full card or account number, email,
++ *    phone number or birthdate. Names, addresses, birthdates and SSNs are never sent here.
+  *
+- * Names, addresses, birthdates and SSNs typed into a letter stay in the browser. Only the letter type, who it is to,
+- * the disputed items (creditor, last 4 digits, reason) and which covered documents are enclosed are saved.
++ *  POST   /scrybe/documents           Save a covered copy (multipart: name, pages[] PNG, confirm)
++ *  GET    /scrybe/documents           Your saved covered copies
++ *  GET    /scrybe/documents/:id/file  Download one
++ *  DELETE /scrybe/documents/:id       Delete one now
++ *  GET    /scrybe/disputes            Your dispute letters (no personal details)
++ *  POST   /scrybe/disputes            Record a letter (optionally logs "Disputed an error")
+  */
+-import { randomUUID } from 'node:crypto';
+ import { z } from 'zod';
+ import { sql } from 'drizzle-orm';
+ import { zValidator } from '@hono/zod-validator';
+ import { db } from '@cio/db/drizzle';
++import { piiInText } from '@cio/utils/scrybe';
+ import { Hono } from '@api/utils/hono';
+ import { authMiddleware } from '@api/middlewares/auth';
+ import { orgMemberMiddleware } from '@api/middlewares/org-member';
+-import { scanImage, applyBoxes, toPageImages, pagesToPdf } from './redact';
++import { scanImage, pagesToPdf } from './redact';
+ 
+ const rows = <T>(r: unknown) => ((r as { rows?: T[] }).rows ?? (r as T[])) as T[];
++const KEEP_DAYS = 60;
+ 
+ let ready: Promise<void> | null = null;
+ function ensureTables() {
+@@ -40,6 +45,9 @@ function ensureTables() {
+         data bytea not null,
+         created_at timestamptz not null default now()
+       )`);
++    await db.execute(
++      sql`alter table scrybe_document add column if not exists expires_at timestamptz not null default now() + interval '60 days'`
++    );
+     await db.execute(sql`
+       create table if not exists scrybe_dispute (
+         id uuid primary key default gen_random_uuid(),
+@@ -55,42 +63,43 @@ function ensureTables() {
+   return ready;
+ }
+ 
+-// Uploads waiting for review. Originals live only here, in memory, and expire.
+-type Pending = { owner: string; name: string; pages: Buffer[]; expires: number };
+-const pending = new Map<string, Pending>();
+-const TTL = 20 * 60_000;
+-setInterval(() => {
+-  const now = Date.now();
+-  for (const [k, v] of pending) if (v.expires < now) pending.delete(k);
+-}, 60_000).unref();
++// Auto-delete expired covered copies every hour.
++async function purgeExpired() {
++  await ensureTables();
++  await db.execute(sql`delete from scrybe_document where expires_at < now()`);
++}
++setInterval(() => purgeExpired().catch((e) => console.error('[scrybe-documents]', e)), 60 * 60_000).unref();
+ 
+-const MAX_BYTES = 12 * 1024 * 1024;
+-const OK_TYPES = ['application/pdf', 'image/png', 'image/jpeg', 'image/webp', 'image/heic', 'image/heif'];
++const MAX_BYTES = 8 * 1024 * 1024;
+ 
+-const ZBox = z.object({ x0: z.number(), y0: z.number(), x1: z.number(), y1: z.number() });
+-const ZSave = z.object({
+-  scanId: z.string().uuid(),
+-  name: z.string().min(1).max(120),
+-  pages: z
+-    .array(z.object({ boxes: z.array(ZBox).max(300) }))
+-    .min(1)
+-    .max(10)
+-});
++// Free-text guard: names of companies and short details only, never identifying numbers.
++const clean = (max: number) =>
++  z
++    .string()
++    .max(max)
++    .superRefine((v, ctx) => {
++      const found = piiInText(v);
++      if (found.length)
++        ctx.addIssue({
++          code: z.ZodIssueCode.custom,
++          message: `Remove ${found.join(', ')}. Only the last 4 digits of an account are needed.`
++        });
++    });
+ 
+ export const DISPUTE_KINDS = ['bureau', 'identity-theft', 'company'] as const;
+ const ZDispute = z.object({
+   kind: z.enum(DISPUTE_KINDS),
+-  recipient: z.string().min(2).max(160),
++  recipient: clean(160).pipe(z.string().min(2)),
+   items: z
+     .array(
+       z.object({
+-        creditor: z.string().min(1).max(120),
++        creditor: clean(120).pipe(z.string().min(1)),
+         last4: z
+           .string()
+-          .regex(/^\d{0,4}$/)
++          .regex(/^\d{0,4}$/, 'Use only the last 4 digits')
+           .default(''),
+         reason: z.string().min(1).max(120),
+-        detail: z.string().max(500).default('')
++        detail: clean(500).default('')
+       })
+     )
+     .min(1)
+@@ -105,70 +114,67 @@ const who = (c: { get: (k: never) => unknown; req: { header: (k: string) => stri
+ });
+ 
+ export const documentsRouter = new Hono()
+-  .post('/documents/scan', authMiddleware, orgMemberMiddleware, async (c) => {
+-    const { userId } = who(c);
+-    const body = await c.req.parseBody();
+-    const file = body.file;
+-    if (!(file instanceof File)) return c.json({ success: false, error: 'Choose a photo or PDF to upload' }, 400);
+-    if (file.size > MAX_BYTES) return c.json({ success: false, error: 'File is over 12 MB' }, 400);
+-    if (!OK_TYPES.includes(file.type))
+-      return c.json({ success: false, error: 'Upload a PDF or a photo (JPG, PNG, HEIC)' }, 400);
+-
+-    const raw = Buffer.from(await file.arrayBuffer());
+-    const images = await toPageImages(raw, file.type);
+-    const out: { image: string; width: number; height: number; boxes: unknown[] }[] = [];
+-    const normalized: Buffer[] = [];
+-    for (const img of images) {
+-      const s = await scanImage(img);
+-      normalized.push(s.png);
+-      out.push({
+-        image: `data:image/png;base64,${s.png.toString('base64')}`,
+-        width: s.width,
+-        height: s.height,
+-        boxes: s.boxes
+-      });
+-    }
+-    const scanId = randomUUID();
+-    pending.set(scanId, { owner: userId, name: file.name, pages: normalized, expires: Date.now() + TTL });
+-    return c.json({ success: true, data: { scanId, name: file.name.replace(/\.[^.]+$/, ''), pages: out } });
+-  })
+-  .post('/documents/save', authMiddleware, orgMemberMiddleware, zValidator('json', ZSave), async (c) => {
++  .post('/documents', authMiddleware, orgMemberMiddleware, async (c) => {
+     await ensureTables();
+     const { orgId, userId } = who(c);
+-    const b = c.req.valid('json');
+-    const p = pending.get(b.scanId);
+-    if (!p || p.owner !== userId)
+-      return c.json({ success: false, error: 'This upload expired. Please upload it again.' }, 410);
+-    if (b.pages.length !== p.pages.length) return c.json({ success: false, error: 'Page count does not match' }, 400);
++    const body = await c.req.parseBody({ all: true });
++    const name = String(body.name ?? '')
++      .trim()
++      .slice(0, 120);
++    const confirm = body.confirm === 'true';
++    const files = ([] as unknown[])
++      .concat(body['pages'] ?? body['pages[]'] ?? [])
++      .filter((f) => f instanceof File) as File[];
++    if (!name || piiInText(name).length)
++      return c.json({ success: false, error: 'Give the document a plain name' }, 400);
++    if (!files.length || files.length > 10) return c.json({ success: false, error: 'Send 1 to 10 covered pages' }, 400);
++    if (files.some((f) => f.type !== 'image/png' || f.size > MAX_BYTES))
++      return c.json({ success: false, error: 'Pages must be covered PNG images under 8 MB' }, 400);
+ 
+-    const covered: Buffer[] = [];
+-    for (let i = 0; i < p.pages.length; i++) covered.push(await applyBoxes(p.pages[i], b.pages[i].boxes));
+-    const multi = covered.length > 1;
+-    const data = multi ? await pagesToPdf(covered) : covered[0];
+-    const mime = multi ? 'application/pdf' : 'image/png';
+-    const total = b.pages.reduce((n, pg) => n + pg.boxes.length, 0);
+-    pending.delete(b.scanId); // the original is gone from here on
++    // Second check: scan the covered pages again before anything is stored.
++    const pages: Buffer[] = [];
++    const leftovers: { page: number; type: string; x0: number; y0: number; x1: number; y1: number }[] = [];
++    for (let i = 0; i < files.length; i++) {
++      const s = await scanImage(Buffer.from(await files[i].arrayBuffer()));
++      pages.push(s.png);
++      for (const b of s.boxes) leftovers.push({ page: i, ...b });
++    }
++    if (leftovers.length && !confirm) {
++      return c.json(
++        {
++          success: false,
++          error: `Not saved. ${leftovers.length} spot(s) still look private. Cover them, or confirm they are safe.`,
++          data: { leftovers }
++        },
++        422
++      );
++    }
+ 
+-    const [doc] = rows<{ id: string }>(
++    const multi = pages.length > 1;
++    const data = multi ? await pagesToPdf(pages) : pages[0];
++    const mime = multi ? 'application/pdf' : 'image/png';
++    const covered = Number(body.covered ?? 0) || 0;
++    const [doc] = rows<{ id: string; expiresAt: string }>(
+       await db.execute(sql`
+-        insert into scrybe_document (organization_id, profile_id, name, mime, pages, covered, data)
+-        values (${orgId}, ${userId}, ${b.name}, ${mime}, ${covered.length}, ${total}, ${data})
+-        returning id`)
++        insert into scrybe_document (organization_id, profile_id, name, mime, pages, covered, data, expires_at)
++        values (${orgId}, ${userId}, ${name}, ${mime}, ${pages.length}, ${covered}, ${data},
++                now() + make_interval(days => ${KEEP_DAYS}))
++        returning id, expires_at as "expiresAt"`)
+     );
+-    return c.json({ success: true, data: { id: doc.id, mime, pages: covered.length, covered: total } });
++    return c.json({ success: true, data: { id: doc.id, expiresAt: doc.expiresAt } });
+   })
+   .get('/documents', authMiddleware, orgMemberMiddleware, async (c) => {
+-    await ensureTables();
++    await purgeExpired();
+     const { orgId, userId } = who(c);
+     const list = rows(
+       await db.execute(sql`
+-        select id, name, mime, pages, covered, created_at as "createdAt" from scrybe_document
+-        where organization_id = ${orgId} and profile_id = ${userId} order by created_at desc`)
++        select id, name, mime, pages, covered, created_at as "createdAt", expires_at as "expiresAt"
++        from scrybe_document where organization_id = ${orgId} and profile_id = ${userId} order by created_at desc`)
+     );
+     return c.json({ success: true, data: list });
+   })
+   .get('/documents/:id/file', authMiddleware, orgMemberMiddleware, async (c) => {
+-    await ensureTables();
++    await purgeExpired();
+     const { orgId, userId } = who(c);
+     const [d] = rows<{ name: string; mime: string; data: Buffer }>(
+       await db.execute(sql`
+@@ -203,22 +209,30 @@ export const documentsRouter = new Hono()
+     );
+     return c.json({ success: true, data: list });
+   })
+-  .post('/disputes', authMiddleware, orgMemberMiddleware, zValidator('json', ZDispute), async (c) => {
+-    await ensureTables();
+-    const { orgId, userId } = who(c);
+-    const b = c.req.valid('json');
+-    const ids = `{${b.documentIds.join(',')}}`;
+-    const [d] = rows<{ id: string }>(
+-      await db.execute(sql`
++  .post(
++    '/disputes',
++    authMiddleware,
++    orgMemberMiddleware,
++    zValidator('json', ZDispute, (r, c) => {
++      if (!r.success) return c.json({ success: false, error: r.error.issues[0]?.message ?? 'Check the form' }, 400);
++    }),
++    async (c) => {
++      await ensureTables();
++      const { orgId, userId } = who(c);
++      const b = c.req.valid('json');
++      const ids = `{${b.documentIds.join(',')}}`;
++      const [d] = rows<{ id: string }>(
++        await db.execute(sql`
+         insert into scrybe_dispute (organization_id, profile_id, kind, recipient, items, document_ids)
+         values (${orgId}, ${userId}, ${b.kind}, ${b.recipient}, ${JSON.stringify(b.items)}::jsonb, ${ids}::uuid[])
+         returning id`)
+-    );
+-    if (b.logMilestone) {
+-      const note = `${b.items.length} item(s) to ${b.recipient}`;
+-      await db.execute(sql`
++      );
++      if (b.logMilestone) {
++        const note = `${b.items.length} item(s) to ${b.recipient}`;
++        await db.execute(sql`
+         insert into scrybe_credit_milestone (organization_id, profile_id, kind, note)
+         values (${orgId}, ${userId}, 'Disputed an error', ${note})`);
++      }
++      return c.json({ success: true, data: { id: d.id } });
+     }
+-    return c.json({ success: true, data: { id: d.id } });
+-  });
++  );
+diff --git a/apps/api/src/routes/scrybe/redact.ts b/apps/api/src/routes/scrybe/redact.ts
+index 5ea1d0c..896e45e 100644
+--- a/apps/api/src/routes/scrybe/redact.ts
++++ b/apps/api/src/routes/scrybe/redact.ts
+@@ -1,20 +1,18 @@
+ /**
+- * Scrybe document redaction: OCR a page, find sensitive values, cover them with solid boxes.
+- * Solid fills (not blur) so the hidden text cannot be recovered. Only the redacted copy leaves this module.
+- *
+- * Images (jpg/png/webp/heic via sharp) -> redacted PNG.  PDFs -> each page rendered, redacted, rebuilt as an image-only PDF
+- * (so no hidden text layer survives).
++ * Scrybe server-side check. Originals are covered in the person's browser (see dashboard
++ * features/scrybe/ocr.ts) and never uploaded. This module re-scans the already covered pages
++ * before saving, so a missed number is caught before anything is stored.
++ * OCR runs on this server with local language files; no outside service is called.
+  */
+ import { createRequire } from 'node:module';
+ import path from 'node:path';
+ import sharp from 'sharp';
+ import { createWorker, type Worker } from 'tesseract.js';
+ import { PDFDocument } from 'pdf-lib';
++import { findInLine } from '@cio/utils/scrybe';
+ 
+ const require = createRequire(import.meta.url);
+ 
+-export type Finding = { type: string; page: number };
+-
+ type Word = { text: string; bbox: { x0: number; y0: number; x1: number; y1: number } };
+ type Line = { words: Word[] };
+ 
+@@ -27,56 +25,6 @@ function getWorker() {
+   return workerP;
+ }
+ 
+-const luhn = (digits: string) => {
+-  let sum = 0;
+-  for (let i = 0; i < digits.length; i++) {
+-    let n = Number(digits[digits.length - 1 - i]);
+-    if (i % 2) n = n * 2 > 9 ? n * 2 - 9 : n * 2;
+-    sum += n;
+-  }
+-  return sum % 10 === 0;
+-};
+-
+-// Pattern rules run on each OCR line. Each returns [start, end) character spans to cover.
+-const RULES: { type: string; test: (line: string) => [number, number][] }[] = [
+-  { type: 'SSN', test: (l) => spans(l, /\b\d{3}[- ]\d{2}[- ]\d{4}\b|\b(?<=SSN\D{0,6})\d{9}\b/gi) },
+-  {
+-    type: 'Card number',
+-    test: (l) => spans(l, /\b(?:\d[ -]?){13,19}\b/g).filter(([a, b]) => luhn(l.slice(a, b).replace(/\D/g, '')))
+-  },
+-  // Card numbers often OCR as four groups of four; also catch anything after a card/account style label
+-  { type: 'Card number', test: (l) => spans(l, /\b\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{1,4}\b/g) },
+-  {
+-    type: 'Account number',
+-    test: (l) => {
+-      const m = l.match(/\b(card|acct|account|routing|policy|member id|member #|loan)\b[^:#]*[:#]\s*/i);
+-      return m ? [[m.index! + m[0].length, l.length]] : [];
+-    }
+-  },
+-  { type: 'Email', test: (l) => spans(l, /[\w.+-]+@[\w-]+\.[\w.]+/g) },
+-  { type: 'Phone', test: (l) => spans(l, /(?:\(\d{3}\)\s?|\b\d{3}[-. ])\d{3}[-. ]\d{4}\b/g) },
+-  { type: 'ID number', test: (l) => spans(l, /\b[A-Z]\d{7,8}\b/g) },
+-  { type: 'Account number', test: (l) => spans(l, /\b\d{6,}\b/g) },
+-  {
+-    type: 'Birthdate',
+-    test: (l) => (/birth|dob|born/i.test(l) ? spans(l, /\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b/g) : [])
+-  },
+-  // Labeled fields: cover everything after the label
+-  {
+-    type: 'Name or address',
+-    test: (l) => {
+-      const m = l.match(/^\s*(name|full name|address|street|mailing address|patient|member name)\s*[:#]\s*/i);
+-      return m ? [[m[0].length, l.length]] : [];
+-    }
+-  }
+-];
+-
+-function spans(line: string, re: RegExp): [number, number][] {
+-  const out: [number, number][] = [];
+-  for (const m of line.matchAll(re)) out.push([m.index!, m.index! + m[0].length]);
+-  return out;
+-}
+-
+ export type Box = { x0: number; y0: number; x1: number; y1: number; type: string };
+ 
+ /** Scan one image: returns a normalized PNG plus suggested boxes (nothing is covered yet). */
+@@ -98,12 +46,12 @@ export async function scanImage(input: Buffer) {
+       starts.push(text.length ? text.length + 1 : 0);
+       text += (text.length ? ' ' : '') + w.text;
+     }
+-    for (const rule of RULES) {
+-      for (const [a, b] of rule.test(text)) {
+-        const hit = line.words.filter((w, i) => starts[i] < b && starts[i] + w.text.length > a);
++    for (const f of findInLine(text)) {
++      {
++        const hit = line.words.filter((w, i) => starts[i] < f.end && starts[i] + w.text.length > f.start);
+         if (!hit.length) continue;
+         boxes.push({
+-          type: rule.type,
++          type: f.type,
+           x0: Math.min(...hit.map((w) => w.bbox.x0)) - 6,
+           y0: Math.min(...hit.map((w) => w.bbox.y0)) - 6,
+           x1: Math.max(...hit.map((w) => w.bbox.x1)) + 6,
+@@ -112,10 +60,27 @@ export async function scanImage(input: Buffer) {
+       }
+     }
+   }
++  // These pages are already covered: skip spots that are already blacked out.
++  const raw = await sharp(png).greyscale().raw().toBuffer({ resolveWithObject: true });
++  const stillVisible = (b: Box) => {
++    const x0 = Math.max(0, Math.round(b.x0 + 6));
++    const y0 = Math.max(0, Math.round(b.y0 + 6));
++    const x1 = Math.min(raw.info.width, Math.round(b.x1 - 6));
++    const y1 = Math.min(raw.info.height, Math.round(b.y1 - 6));
++    let dark = 0;
++    let all = 0;
++    for (let y = y0; y < y1; y++)
++      for (let x = x0; x < x1; x++) {
++        all++;
++        if (raw.data[y * raw.info.width + x] < 60) dark++;
++      }
++    return !all || dark / all < 0.7;
++  };
++  const visible = boxes.filter(stillVisible);
+   // Drop boxes fully inside another box
+-  const kept = boxes.filter(
++  const kept = visible.filter(
+     (b, i) =>
+-      !boxes.some(
++      !visible.some(
+         (o, j) =>
+           j !== i &&
+           o.x0 <= b.x0 &&
+@@ -128,132 +93,14 @@ export async function scanImage(input: Buffer) {
+   return { png, width: info.width, height: info.height, boxes: kept };
+ }
+ 
+-/** Burn solid black boxes into a PNG. */
+-export async function applyBoxes(png: Buffer, boxes: Omit<Box, 'type'>[]) {
+-  const meta = await sharp(png).metadata();
+-  const W = meta.width ?? 0;
+-  const H = meta.height ?? 0;
+-  const overlays = boxes
+-    .map((b) => {
+-      const left = Math.max(0, Math.round(b.x0));
+-      const top = Math.max(0, Math.round(b.y0));
+-      const width = Math.min(W - left, Math.round(b.x1 - b.x0));
+-      const height = Math.min(H - top, Math.round(b.y1 - b.y0));
+-      return { left, top, width, height };
+-    })
+-    .filter((b) => b.width > 0 && b.height > 0)
+-    .map((b) => ({
+-      input: { create: { width: b.width, height: b.height, channels: 3 as const, background: { r: 0, g: 0, b: 0 } } },
+-      left: b.left,
+-      top: b.top
+-    }));
+-  return overlays.length ? sharp(png).composite(overlays).png().toBuffer() : png;
+-}
+-
+-/** Turn an upload (image or PDF) into page images, max 10 pages. */
+-export async function toPageImages(input: Buffer, mime: string): Promise<Buffer[]> {
+-  if (mime !== 'application/pdf') return [input];
+-  const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+-  const { createCanvas } = await import('@napi-rs/canvas');
+-  const doc = await pdfjs.getDocument({ data: new Uint8Array(input), isEvalSupported: false }).promise;
+-  const out: Buffer[] = [];
+-  for (let n = 1; n <= Math.min(doc.numPages, 10); n++) {
+-    const page = await doc.getPage(n);
+-    const viewport = page.getViewport({ scale: 2 });
+-    const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
+-    const ctx = canvas.getContext('2d');
+-    ctx.fillStyle = 'white';
+-    ctx.fillRect(0, 0, canvas.width, canvas.height);
+-    await page.render({ canvasContext: ctx as never, viewport }).promise;
+-    out.push(canvas.toBuffer('image/png'));
+-  }
+-  return out;
+-}
+-
+ /** Build an image-only PDF from redacted page PNGs (no hidden text layer). */
+ export async function pagesToPdf(pages: Buffer[]) {
+   const pdf = await PDFDocument.create();
+   for (const png of pages) {
+     const img = await pdf.embedPng(png);
+-    const w = img.width / 2;
+-    const h = img.height / 2;
++    const w = img.width / 2.5;
++    const h = img.height / 2.5;
+     pdf.addPage([w, h]).drawImage(img, { x: 0, y: 0, width: w, height: h });
+   }
+   return Buffer.from(await pdf.save());
+ }
+-
+-/** Redact one image buffer. Returns PNG bytes and what was found. */
+-export async function redactImage(input: Buffer, page = 1) {
+-  const img = sharp(input, { failOn: 'none' }).rotate();
+-  const { data: png, info } = await img.png().toBuffer({ resolveWithObject: true });
+-  const worker = await getWorker();
+-  const { data } = await worker.recognize(png, {}, { blocks: true });
+-
+-  const boxes: Word['bbox'][] = [];
+-  const findings: Finding[] = [];
+-  const lines: Line[] = (data.blocks ?? []).flatMap((b) => b.paragraphs.flatMap((p) => p.lines as unknown as Line[]));
+-  for (const line of lines) {
+-    // Rebuild the line text and remember where each word starts
+-    let text = '';
+-    const starts: number[] = [];
+-    for (const w of line.words) {
+-      starts.push(text.length ? text.length + 1 : 0);
+-      text += (text.length ? ' ' : '') + w.text;
+-    }
+-    for (const rule of RULES) {
+-      for (const [a, b] of rule.test(text)) {
+-        findings.push({ type: rule.type, page });
+-        line.words.forEach((w, i) => {
+-          const ws = starts[i];
+-          const we = ws + w.text.length;
+-          if (ws < b && we > a) boxes.push(w.bbox);
+-        });
+-      }
+-    }
+-  }
+-
+-  const pad = 6;
+-  const overlays = boxes.map((b) => ({
+-    input: {
+-      create: {
+-        width: Math.max(1, b.x1 - b.x0 + pad * 2),
+-        height: Math.max(1, b.y1 - b.y0 + pad * 2),
+-        channels: 3 as const,
+-        background: { r: 0, g: 0, b: 0 }
+-      }
+-    },
+-    left: Math.max(0, b.x0 - pad),
+-    top: Math.max(0, b.y0 - pad)
+-  }));
+-  const out = overlays.length ? await sharp(png).composite(overlays).png().toBuffer() : png;
+-  // De-duplicate finding types per page for the summary
+-  const uniq = [...new Map(findings.map((f) => [`${f.page}:${f.type}`, f])).values()];
+-  return { png: out, width: info.width, height: info.height, findings: uniq, boxes: boxes.length };
+-}
+-
+-/** Render each PDF page to an image, redact it, and rebuild an image-only PDF. */
+-export async function redactPdf(input: Buffer) {
+-  const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+-  const { createCanvas } = await import('@napi-rs/canvas');
+-  const doc = await pdfjs.getDocument({ data: new Uint8Array(input), isEvalSupported: false }).promise;
+-  const outPdf = await PDFDocument.create();
+-  const findings: Finding[] = [];
+-  let boxes = 0;
+-  const pages = Math.min(doc.numPages, 25);
+-  for (let n = 1; n <= pages; n++) {
+-    const page = await doc.getPage(n);
+-    const viewport = page.getViewport({ scale: 2 });
+-    const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
+-    const ctx = canvas.getContext('2d');
+-    ctx.fillStyle = 'white';
+-    ctx.fillRect(0, 0, canvas.width, canvas.height);
+-    await page.render({ canvasContext: ctx as never, viewport }).promise;
+-    const r = await redactImage(canvas.toBuffer('image/png'), n);
+-    findings.push(...r.findings);
+-    boxes += r.boxes;
+-    const embedded = await outPdf.embedPng(r.png);
+-    const p = outPdf.addPage([viewport.width / 2, viewport.height / 2]);
+-    p.drawImage(embedded, { x: 0, y: 0, width: viewport.width / 2, height: viewport.height / 2 });
+-  }
+-  return { pdf: Buffer.from(await outPdf.save()), findings, boxes, pages };
+-}
+diff --git a/apps/dashboard/package.json b/apps/dashboard/package.json
+index 06a0489..5b15a3a 100644
+--- a/apps/dashboard/package.json
++++ b/apps/dashboard/package.json
+@@ -4,10 +4,10 @@
+   "version": "0.0.1",
+   "main": "main.js",
+   "scripts": {
+-    "dev": "vite dev --port 5173",
++    "dev": "node scripts/scrybe-ocr-assets.mjs && vite dev --port 5173",
+     "dev:https": "cross-env HTTPS=true pnpm run dev",
+     "prebuild": "pnpm --filter @cio/ui run build",
+-    "build": "vite build",
++    "build": "node scripts/scrybe-ocr-assets.mjs && vite build",
+     "preview": "vite preview",
+     "lint": "eslint ./src",
+     "lint:fix": "eslint ./src --fix",
+@@ -43,6 +43,7 @@
+     "@sveltekit-i18n/parser-icu": "^1.0.8",
+     "@tailwindcss/forms": "^0.5.4",
+     "@tailwindcss/postcss": "^4.1.17",
++    "@tesseract.js-data/eng": "1.0.0",
+     "@types/pluralize": "0.0.30",
+     "ai": "^6.0.158",
+     "axios": "^1.8.4",
+@@ -72,6 +73,8 @@
+     "mediabunny": "^1.62.0",
+     "openai-edge": "^1.2.2",
+     "papaparse": "^5.4.1",
++    "pdf-lib": "1.17.1",
++    "pdfjs-dist": "4.10.38",
+     "pluralize": "^8.0.0",
+     "plyr": "^3.7.8",
+     "posthog-js": "^1.180.1",
+@@ -81,6 +84,8 @@
+     "svelte-awesome-color-picker": "^3.1.4",
+     "svelte-meta-tags": "^3.1.2",
+     "sveltekit-i18n": "^2.4.2",
++    "tesseract.js": "5.1.1",
++    "tesseract.js-core": "5.1.1",
+     "tldts": "^6.1.41",
+     "unsplash-js": "^7.0.18",
+     "utf-8-validate": "^6.0.5",
+diff --git a/apps/dashboard/scripts/scrybe-ocr-assets.mjs b/apps/dashboard/scripts/scrybe-ocr-assets.mjs
+new file mode 100644
+index 0000000..cdd3701
+--- /dev/null
++++ b/apps/dashboard/scripts/scrybe-ocr-assets.mjs
+@@ -0,0 +1,26 @@
++// Copies the OCR engine, English language data and PDF worker into static/scrybe/ocr,
++// so the Dispute Helper reads documents in the browser without contacting any outside service.
++import { createRequire } from 'node:module';
++import { copyFileSync, mkdirSync } from 'node:fs';
++import path from 'node:path';
++
++const require = createRequire(import.meta.url);
++const out = path.resolve('static/scrybe/ocr');
++mkdirSync(out, { recursive: true });
++const dir = (pkg) => path.dirname(require.resolve(`${pkg}/package.json`));
++const core = dir('tesseract.js-core');
++const files = [
++  [path.join(dir('tesseract.js'), 'dist/worker.min.js')],
++  ...[
++    'tesseract-core-lstm.js',
++    'tesseract-core-lstm.wasm',
++    'tesseract-core-lstm.wasm.js',
++    'tesseract-core-simd-lstm.js',
++    'tesseract-core-simd-lstm.wasm',
++    'tesseract-core-simd-lstm.wasm.js'
++  ].map((f) => [path.join(core, f)]),
++  [path.join(dir('@tesseract.js-data/eng'), '4.0.0_best_int/eng.traineddata.gz')],
++  [path.join(dir('pdfjs-dist'), 'legacy/build/pdf.worker.min.mjs')]
++];
++for (const [src] of files) copyFileSync(src, path.join(out, path.basename(src)));
++console.log(`[scrybe] OCR assets copied to ${out}`);
+diff --git a/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte b/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
+index 92a787b..edc9699 100644
+--- a/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
++++ b/apps/dashboard/src/lib/features/scrybe/dispute-helper.svelte
+@@ -5,67 +5,94 @@
+   import { get } from 'svelte/store';
+   import { currentOrg } from '$lib/utils/store/org';
+   import { getRequestBaseUrl } from '$lib/utils/services/api';
++  import { piiInText } from '@cio/utils/scrybe';
+   import { scrybeApi } from './api';
++  import { fileToPages, detect, cover, toBlob, coveredFile, type Box as RawBox } from './ocr';
+   import { KINDS, BUREAUS, REASONS, buildLetter, type DisputeKind, type DisputeItem } from './letters';
+ 
+-  type Box = { x0: number; y0: number; x1: number; y1: number; type: string; on: boolean };
+-  type Page = { image: string; width: number; height: number; boxes: Box[] };
+-  type Doc = { id: string; name: string; mime: string; pages: number; covered: number; createdAt: string };
++  type Box = RawBox & { on: boolean };
++  type View = { image: string; width: number; height: number; boxes: Box[] };
++  type Saved = {
++    id: string;
++    name: string;
++    mime: string;
++    pages: number;
++    covered: number;
++    createdAt: string;
++    expiresAt: string;
++  };
++  type Local = { key: string; name: string; file: File; url: string; covered: number };
+ 
+-  // ---------- Step 1: cover private info ----------
+-  let scanId = $state('');
++  const field = 'w-full rounded-md border bg-transparent px-3 py-2 text-sm';
++  const primary = 'background:var(--primary);color:var(--primary-foreground)';
++
++  // ---------- Step 1: cover private info (all on this device) ----------
++  let canvases: HTMLCanvasElement[] = []; // the pages being reviewed; never uploaded
++  let views: View[] = $state([]);
+   let docName = $state('');
+-  let pages: Page[] = $state([]);
+-  let scanning = $state(false);
+-  let saving = $state(false);
+-  let drawMode = $state(true);
++  let status = $state('');
++  let busy = $state(false);
+   let msg = $state('');
++  let drawMode = $state(true);
++  let trustLeftovers = $state(false);
++  let needsRecheck = $state(false);
+   let draft: { page: number; x: number; y: number; x2: number; y2: number } | null = $state(null);
+ 
+-  const field = 'w-full rounded-md border bg-transparent px-3 py-2 text-sm';
++  let locals: Local[] = $state([]);
++  let saved: Saved[] = $state([]);
++
++  function show(pages: HTMLCanvasElement[], boxes: RawBox[][]) {
++    canvases = pages;
++    views = pages.map((c, i) => ({
++      image: c.toDataURL('image/png'),
++      width: c.width,
++      height: c.height,
++      boxes: boxes[i].map((b) => ({ ...b, on: true }))
++    }));
++  }
+ 
+   async function upload(e: Event) {
+-    const f = (e.target as HTMLInputElement).files?.[0];
++    const input = e.target as HTMLInputElement;
++    const f = input.files?.[0];
++    input.value = '';
+     if (!f) return;
+-    scanning = true;
++    busy = true;
+     msg = '';
+-    pages = [];
++    views = [];
++    trustLeftovers = false;
++    needsRecheck = false;
+     try {
+-      const fd = new FormData();
+-      fd.append('file', f);
+-      const res = await fetch(`${getRequestBaseUrl()}/scrybe/documents/scan`, {
+-        method: 'POST',
+-        body: fd,
+-        credentials: 'include',
+-        headers: { 'cio-org-id': get(currentOrg)?.id ?? '' }
+-      });
+-      const body = await res.json();
+-      if (!res.ok || !body.success) throw new Error(body.error ?? 'Upload failed');
+-      scanId = body.data.scanId;
+-      docName = body.data.name;
+-      pages = body.data.pages.map((p: Page) => ({ ...p, boxes: p.boxes.map((b) => ({ ...b, on: true })) }));
++      status = 'Opening your file on this device...';
++      const pages = await fileToPages(f);
++      const boxes: RawBox[][] = [];
++      for (let i = 0; i < pages.length; i++) {
++        status = `Looking for private info, page ${i + 1} of ${pages.length}...`;
++        boxes.push(await detect(pages[i]));
++      }
++      docName = f.name.replace(/\.[^.]+$/, '');
++      show(pages, boxes);
+     } catch (err) {
+-      msg = (err as Error).message;
++      msg = `Could not read that file. ${(err as Error).message}`;
+     } finally {
+-      scanning = false;
+-      (e.target as HTMLInputElement).value = '';
++      busy = false;
++      status = '';
+     }
+   }
+ 
+-  function point(ev: PointerEvent, svg: SVGSVGElement, p: Page) {
++  function point(ev: PointerEvent, svg: SVGSVGElement, v: View) {
+     const r = svg.getBoundingClientRect();
+-    return { x: ((ev.clientX - r.left) / r.width) * p.width, y: ((ev.clientY - r.top) / r.height) * p.height };
++    return { x: ((ev.clientX - r.left) / r.width) * v.width, y: ((ev.clientY - r.top) / r.height) * v.height };
+   }
+   function down(ev: PointerEvent, i: number) {
+     if (!drawMode || (ev.target as Element).tagName === 'rect') return;
+     const svg = ev.currentTarget as SVGSVGElement;
+     svg.setPointerCapture(ev.pointerId);
+-    const { x, y } = point(ev, svg, pages[i]);
++    const { x, y } = point(ev, svg, views[i]);
+     draft = { page: i, x, y, x2: x, y2: y };
+   }
+   function move(ev: PointerEvent, i: number) {
+     if (!draft || draft.page !== i) return;
+-    const { x, y } = point(ev, ev.currentTarget as SVGSVGElement, pages[i]);
++    const { x, y } = point(ev, ev.currentTarget as SVGSVGElement, views[i]);
+     draft.x2 = x;
+     draft.y2 = y;
+   }
+@@ -73,63 +100,155 @@
+     if (!draft) return;
+     const d = draft;
+     draft = null;
+-    const b = {
+-      x0: Math.min(d.x, d.x2),
+-      y0: Math.min(d.y, d.y2),
+-      x1: Math.max(d.x, d.x2),
+-      y1: Math.max(d.y, d.y2)
+-    };
++    const b = { x0: Math.min(d.x, d.x2), y0: Math.min(d.y, d.y2), x1: Math.max(d.x, d.x2), y1: Math.max(d.y, d.y2) };
+     if (b.x1 - b.x0 < 8 || b.y1 - b.y0 < 8) return;
+-    pages[d.page].boxes.push({ ...b, type: 'Added by you', on: true });
++    views[d.page].boxes.push({ ...b, type: 'Added by you', on: true });
+   }
+ 
+-  const onCount = $derived(pages.reduce((n, p) => n + p.boxes.filter((b) => b.on).length, 0));
+-  const found = $derived(pages.reduce((n, p) => n + p.boxes.filter((b) => b.type !== 'Added by you').length, 0));
++  const onCount = $derived(views.reduce((n, p) => n + p.boxes.filter((b) => b.on).length, 0));
++  const found = $derived(views.reduce((n, p) => n + p.boxes.filter((b) => b.type !== 'Added by you').length, 0));
+ 
+-  async function save() {
+-    saving = true;
++  function reset() {
++    canvases = [];
++    views = [];
++    trustLeftovers = false;
++    needsRecheck = false;
++  }
++
++  /** Burn in the boxes, then scan the covered copy again before it can be used. */
++  async function blackOut() {
++    busy = true;
+     msg = '';
+     try {
+-      const r = await scrybeApi<{ id: string; covered: number }>('/documents/save', {
+-        method: 'POST',
+-        body: JSON.stringify({
+-          scanId,
++      const coveredPages = canvases.map((c, i) =>
++        cover(
++          c,
++          views[i].boxes.filter((b) => b.on)
++        )
++      );
++      const total = onCount;
++      if (!trustLeftovers) {
++        const left: RawBox[][] = [];
++        for (let i = 0; i < coveredPages.length; i++) {
++          status = `Double-checking the covered copy, page ${i + 1} of ${coveredPages.length}...`;
++          const burned = views[i].boxes.filter((b) => b.on);
++          const area = (b: RawBox) => Math.max(0, b.x1 - b.x0) * Math.max(0, b.y1 - b.y0);
++          const overlap = (a: RawBox, b: RawBox) =>
++            Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0)) *
++            Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0));
++          // Ignore hits that sit on a bar we just burned in; only flag what is still readable.
++          left.push(
++            (await detect(coveredPages[i], true)).filter((b) => !burned.some((o) => overlap(b, o) >= 0.4 * area(b)))
++          );
++        }
++        const n = left.reduce((a, l) => a + l.length, 0);
++        if (n) {
++          // Keep working on the covered copy; the original is dropped here.
++          show(
++            coveredPages,
++            left.map((l) => l.map((b) => ({ ...b, type: `Still visible: ${b.type}` })))
++          );
++          needsRecheck = true;
++          msg = `${n} spot(s) still look private. Check the new highlights, then black out again.`;
++          return;
++        }
++      }
++      const file = await coveredFile(coveredPages, docName.trim() || 'Document');
++      locals = [
++        {
++          key: crypto.randomUUID(),
+           name: docName.trim() || 'Document',
+-          pages: pages.map((p) => ({
+-            boxes: p.boxes.filter((b) => b.on).map(({ x0, y0, x1, y1 }) => ({ x0, y0, x1, y1 }))
+-          }))
+-        })
++          file,
++          url: URL.createObjectURL(file),
++          covered: total
++        },
++        ...locals
++      ];
++      chosen = [...chosen, `local:${locals[0].key}`];
++      msg = 'Covered copy ready. The original was never uploaded and is now cleared from this page.';
++      reset();
++    } catch (err) {
++      msg = (err as Error).message;
++    } finally {
++      busy = false;
++      status = '';
++    }
++  }
++
++  function download(l: Local) {
++    const a = document.createElement('a');
++    a.href = l.url;
++    a.download = l.file.name;
++    a.click();
++  }
++
++  /** Opt-in: store the covered copy in their account. The server scans it again first. */
++  async function saveToAccount(l: Local, confirm = false) {
++    busy = true;
++    msg = '';
++    try {
++      const fd = new FormData();
++      fd.append('name', l.name);
++      fd.append('covered', String(l.covered));
++      fd.append('confirm', String(confirm));
++      if (l.file.type === 'image/png') fd.append('pages', l.file);
++      else {
++        // multi-page: send each covered page as a PNG
++        const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
++        pdfjs.GlobalWorkerOptions.workerSrc = '/scrybe/ocr/pdf.worker.min.mjs';
++        const doc = await pdfjs.getDocument({ data: new Uint8Array(await l.file.arrayBuffer()) }).promise;
++        for (let n = 1; n <= doc.numPages; n++) {
++          const page = await doc.getPage(n);
++          const vp = page.getViewport({ scale: 2.5 });
++          const c = document.createElement('canvas');
++          c.width = Math.ceil(vp.width);
++          c.height = Math.ceil(vp.height);
++          await page.render({ canvasContext: c.getContext('2d')!, viewport: vp }).promise;
++          fd.append('pages', new File([await toBlob(c)], `page-${n}.png`, { type: 'image/png' }));
++        }
++      }
++      const res = await fetch(`${getRequestBaseUrl()}/scrybe/documents`, {
++        method: 'POST',
++        body: fd,
++        credentials: 'include',
++        headers: { 'cio-org-id': get(currentOrg)?.id ?? '' }
+       });
+-      msg = `Saved with ${r.covered} spot(s) blacked out. The original was not kept.`;
+-      pages = [];
+-      scanId = '';
+-      await loadDocs();
+-      chosen = [...chosen, r.id];
++      const body = await res.json();
++      if (res.status === 422) {
++        msg = body.error;
++        if (window.confirm(`${body.error}\n\nPress OK only if you checked and those spots are safe to keep.`))
++          return saveToAccount(l, true);
++        return;
++      }
++      if (!res.ok || !body.success) throw new Error(body.error ?? 'Could not save');
++      const id = body.data.id as string;
++      chosen = chosen.map((k) => (k === `local:${l.key}` ? id : k));
++      URL.revokeObjectURL(l.url);
++      locals = locals.filter((x) => x.key !== l.key);
++      await loadSaved();
++      msg = `Saved to your account. It deletes itself on ${new Date(body.data.expiresAt).toLocaleDateString()}.`;
+     } catch (err) {
+       msg = (err as Error).message;
+     } finally {
+-      saving = false;
++      busy = false;
+     }
+   }
+ 
+-  // ---------- Saved documents ----------
+-  let docs: Doc[] = $state([]);
+-  async function loadDocs() {
+-    docs = await scrybeApi<Doc[]>('/documents');
++  async function loadSaved() {
++    saved = await scrybeApi<Saved[]>('/documents');
+   }
+-  async function view(d: Doc) {
++  async function viewSaved(d: Saved) {
+     const res = await fetch(`${getRequestBaseUrl()}/scrybe/documents/${d.id}/file`, {
+       credentials: 'include',
+       headers: { 'cio-org-id': get(currentOrg)?.id ?? '' }
+     });
+-    const url = URL.createObjectURL(await res.blob());
+-    window.open(url, '_blank');
++    window.open(URL.createObjectURL(await res.blob()), '_blank');
+   }
+-  async function remove(d: Doc) {
+-    if (!confirm(`Remove "${d.name}"?`)) return;
++  async function deleteSaved(d: Saved) {
++    if (!window.confirm(`Delete "${d.name}" from your account now?`)) return;
+     await scrybeApi(`/documents/${d.id}`, { method: 'DELETE' });
+     chosen = chosen.filter((c) => c !== d.id);
+-    await loadDocs();
++    await loadSaved();
+   }
+ 
+   // ---------- Step 2: dispute letter ----------
+@@ -146,23 +265,35 @@
+   let letterMsg = $state('');
+ 
+   const recipient = $derived(kind === 'company' ? company : (BUREAUS.find((b) => b.name === bureau)?.address ?? ''));
++  const enclosures = $derived([
++    ...locals.map((l) => ({ key: `local:${l.key}`, name: l.name, note: 'on this device' })),
++    ...saved.map((s) => ({ key: s.id, name: s.name, note: 'saved' }))
++  ]);
+ 
+   async function createLetter() {
+     letterMsg = '';
+-    const clean = items.filter((i) => i.creditor.trim());
+-    if (!clean.length) {
++    const list = items.filter((i) => i.creditor.trim());
++    if (!list.length) {
+       letterMsg = 'Add at least one item with the company name.';
+       return;
+     }
++    const companyName = kind === 'company' ? company.split('\n')[0].trim() : bureau;
++    for (const t of [companyName, ...list.flatMap((i) => [i.creditor, i.detail])]) {
++      const bad = piiInText(t);
++      if (bad.length) {
++        letterMsg = `Please remove ${bad.join(', ')} from the form. Only the last 4 digits of an account are needed.`;
++        return;
++      }
++    }
+     creating = true;
+     try {
+       await scrybeApi('/disputes', {
+         method: 'POST',
+         body: JSON.stringify({
+           kind,
+-          recipient: kind === 'company' ? company.split('\n')[0] || 'Company' : bureau,
+-          items: clean,
+-          documentIds: chosen,
++          recipient: companyName || 'Company',
++          items: list,
++          documentIds: chosen.filter((c) => !c.startsWith('local:')),
+           logMilestone: logIt
+         })
+       });
+@@ -171,8 +302,8 @@
+         recipient,
+         fullName,
+         address,
+-        items: clean,
+-        enclosures: docs.filter((d) => chosen.includes(d.id)).map((d) => d.name)
++        items: list,
++        enclosures: enclosures.filter((e) => chosen.includes(e.key)).map((e) => e.name)
+       });
+       letterMsg = logIt ? 'Letter ready. "Disputed an error" was added to your Credit Journey.' : 'Letter ready.';
+       await loadDisputes();
+@@ -195,7 +326,6 @@
+     w.print();
+   }
+ 
+-  // ---------- History ----------
+   type Dispute = { id: string; kind: DisputeKind; recipient: string; items: DisputeItem[]; createdAt: string };
+   let disputes: Dispute[] = $state([]);
+   async function loadDisputes() {
+@@ -207,7 +337,7 @@
+     const id = $currentOrg?.id;
+     if (id && id !== loadedFor) {
+       loadedFor = id;
+-      loadDocs().catch((e) => (msg = e.message));
++      loadSaved().catch((e) => (msg = e.message));
+       loadDisputes().catch(() => {});
+     }
+   });
+@@ -221,18 +351,21 @@
+     <Card.Header>
+       <Card.Title>Step 1. Cover your private info</Card.Title>
+       <Card.Description>
+-        Upload a photo or PDF (a credit report page, a bill, a collection letter). We highlight numbers and details that
+-        look private. Click a highlight to keep it visible, or drag on the page to cover something we missed. Only the
+-        blacked-out copy is saved.
++        Choose a photo or PDF (a credit report page, a bill, a collection letter). It is read here on your device and is
++        never uploaded. We highlight numbers and details that look private. Click a highlight to leave it visible, or
++        drag on the page to cover something we missed.
+       </Card.Description>
+     </Card.Header>
+     <Card.Content class="space-y-4">
+-      <label class="inline-flex cursor-pointer items-center gap-2 rounded-md border px-4 py-2 text-sm font-medium">
+-        <input type="file" accept="application/pdf,image/*" class="hidden" onchange={upload} disabled={scanning} />
+-        {scanning ? 'Reading your document...' : 'Upload a photo or PDF'}
+-      </label>
++      {#if !views.length}
++        <label class="inline-flex cursor-pointer items-center gap-2 rounded-md border px-4 py-2 text-sm font-medium">
++          <input type="file" accept="application/pdf,image/*" class="hidden" onchange={upload} disabled={busy} />
++          {busy ? 'Working...' : 'Choose a photo or PDF'}
++        </label>
++      {/if}
++      {#if status}<p class="text-muted-foreground text-sm">{status}</p>{/if}
+ 
+-      {#if pages.length}
++      {#if views.length}
+         <div class="flex flex-wrap items-center gap-3 rounded-md border p-3 text-sm">
+           <span><b>{found}</b> possible private spots found. <b>{onCount}</b> will be blacked out.</span>
+           <label class="flex items-center gap-2"
+@@ -247,7 +380,7 @@
+           </span>
+         </div>
+ 
+-        {#each pages as p, i (i)}
++        {#each views as p, i (i)}
+           <div class="relative overflow-hidden rounded-md border" style="max-width:820px">
+             <img src={p.image} alt="Page {i + 1}" class="block w-full select-none" draggable="false" />
+             <svg
+@@ -296,43 +429,61 @@
+ 
+         <div class="flex flex-wrap items-end gap-3">
+           <div class="w-72">
+-            <span class="text-muted-foreground text-xs">Name this document</span>
++            <span class="text-muted-foreground text-xs">Name this document (no personal details)</span>
+             <Input bind:value={docName} />
+           </div>
+-          <button
+-            class="rounded-md px-4 py-2 text-sm font-medium"
+-            style="background:var(--primary);color:var(--primary-foreground)"
+-            onclick={save}
+-            disabled={saving}
+-          >
+-            {saving ? 'Saving...' : 'Black out and save'}
++          <button class="rounded-md px-4 py-2 text-sm font-medium" style={primary} onclick={blackOut} disabled={busy}>
++            {busy ? 'Checking...' : 'Black out'}
+           </button>
+-          <Button variant="outline" onclick={() => ((pages = []), (scanId = ''))}>Cancel</Button>
++          <Button variant="outline" onclick={reset}>Cancel</Button>
+         </div>
++        {#if needsRecheck}
++          <label class="flex items-center gap-2 text-sm">
++            <input type="checkbox" bind:checked={trustLeftovers} /> I checked the highlighted spots I left visible. They
++            are not private.
++          </label>
++        {/if}
+         <p class="text-muted-foreground text-xs">
+-          Automatic detection can miss things, especially in blurry photos. Look over every page before you save.
++          After you black out, we scan the covered copy again. Automatic detection can still miss things in blurry
++          photos, so look over every page.
+         </p>
+       {/if}
+       {#if msg}<p class="text-sm">{msg}</p>{/if}
+ 
+-      {#if docs.length}
++      {#if locals.length || saved.length}
+         <div>
+-          <h4 class="mb-2 text-sm font-semibold">Your covered documents</h4>
++          <h4 class="mb-2 text-sm font-semibold">Your covered copies</h4>
+           <table class="w-full text-sm">
+             <tbody>
+-              {#each docs as d (d.id)}
++              {#each locals as l (l.key)}
++                <tr class="border-t">
++                  <td class="py-2">{l.name}</td>
++                  <td class="text-muted-foreground">On this device only. Gone when you leave this page.</td>
++                  <td class="text-right whitespace-nowrap">
++                    <Button variant="ghost" size="sm" onclick={() => download(l)}>Download</Button>
++                    <Button variant="ghost" size="sm" onclick={() => saveToAccount(l)} disabled={busy}
++                      >Save to my account</Button
++                    >
++                  </td>
++                </tr>
++              {/each}
++              {#each saved as d (d.id)}
+                 <tr class="border-t">
+                   <td class="py-2">{d.name}</td>
+-                  <td class="text-muted-foreground">{d.pages} page(s), {d.covered} spot(s) covered</td>
+-                  <td class="text-muted-foreground">{new Date(d.createdAt).toLocaleDateString()}</td>
+-                  <td class="text-right">
+-                    <Button variant="ghost" size="sm" onclick={() => view(d)}>View</Button>
+-                    <Button variant="ghost" size="sm" onclick={() => remove(d)}>Remove</Button>
++                  <td class="text-muted-foreground">
++                    Saved. Deletes itself on {new Date(d.expiresAt).toLocaleDateString()}.
++                  </td>
++                  <td class="text-right whitespace-nowrap">
++                    <Button variant="ghost" size="sm" onclick={() => viewSaved(d)}>View</Button>
++                    <Button variant="ghost" size="sm" onclick={() => deleteSaved(d)}>Delete now</Button>
+                   </td>
+                 </tr>
+               {/each}
+             </tbody>
+           </table>
++          <p class="text-muted-foreground mt-2 text-xs">
++            Saving is optional. Saved copies are checked again for private info and delete themselves after 60 days.
++          </p>
+         </div>
+       {/if}
+     </Card.Content>
+@@ -343,11 +494,19 @@
+     <Card.Header>
+       <Card.Title>Step 2. Write your dispute letter</Card.Title>
+       <Card.Description>
+-        Pick the kind of letter, list what is wrong, and attach your covered documents. Your name and address are used
+-        only to print the letter and are not saved.
++        Pick the kind of letter, list what is wrong, and attach your covered copies. Your name and address only go on
++        the printed letter. They are not sent to us or saved.
+       </Card.Description>
+     </Card.Header>
+     <Card.Content class="space-y-5">
++      <div class="rounded-md border p-4 text-sm" style="border-color:var(--primary)">
++        <p class="font-semibold">Every letter made here is a starting point.</p>
++        <p class="mt-1">
++          It is not legal advice. Before you mail it, bring it to a professional (legal aid, a nonprofit credit
++          counselor, or a consumer attorney) to review it and advise you on next steps.
++        </p>
++      </div>
++
+       <div class="grid gap-3 md:grid-cols-3">
+         {#each KINDS as k (k.value)}
+           <button
+@@ -372,7 +531,7 @@
+               bind:value={company}
+             ></textarea>
+             <p class="text-muted-foreground text-xs">
+-              Use the dispute address shown on your credit report or the company's statement.
++              Use the dispute address on your credit report or the company's statement.
+             </p>
+           {:else}
+             <select class={field} bind:value={bureau}>
+@@ -385,7 +544,7 @@
+           {/if}
+         </div>
+         <div class="space-y-2">
+-          <span class="text-sm font-medium">Your info (printed on the letter, not saved)</span>
++          <span class="text-sm font-medium">Your info (printed on the letter only)</span>
+           <Input placeholder="Full name" bind:value={fullName} />
+           <textarea class={field} rows="2" placeholder="Street address&#10;City, State ZIP" bind:value={address}
+           ></textarea>
+@@ -418,17 +577,20 @@
+           onclick={() => items.push({ creditor: '', last4: '', reason: REASONS[0], detail: '' })}
+           disabled={items.length >= 12}>Add another item</Button
+         >
++        <p class="text-muted-foreground text-xs">
++          Never type a full account number, Social Security number, phone or email here. The form will stop you.
++        </p>
+       </div>
+ 
+       <div class="space-y-2">
+-        <span class="text-sm font-medium">Enclose covered documents</span>
+-        {#each docs as d (d.id)}
++        <span class="text-sm font-medium">Enclose covered copies</span>
++        {#each enclosures as e (e.key)}
+           <label class="flex items-center gap-2 text-sm">
+-            <input type="checkbox" value={d.id} bind:group={chosen} />
+-            {d.name}
++            <input type="checkbox" value={e.key} bind:group={chosen} />
++            {e.name} <span class="text-muted-foreground text-xs">({e.note})</span>
+           </label>
+         {:else}
+-          <p class="text-muted-foreground text-sm">None yet. Cover a document in Step 1 to attach it.</p>
++          <p class="text-muted-foreground text-sm">None yet. Cover a document in Step 1 to enclose it.</p>
+         {/each}
+       </div>
+ 
+@@ -438,7 +600,7 @@
+ 
+       <button
+         class="rounded-md px-4 py-2 text-sm font-medium"
+-        style="background:var(--primary);color:var(--primary-foreground)"
++        style={primary}
+         onclick={createLetter}
+         disabled={creating}
+       >
+@@ -454,11 +616,41 @@
+             <Button variant="outline" onclick={() => navigator.clipboard.writeText(letter)}>Copy text</Button>
+           </div>
+           <p class="text-muted-foreground text-xs">
+-            Mail it by certified mail with return receipt, and keep copies of everything you send. You can edit the
+-            letter above before printing. This is general information, not legal advice.
++            This letter is a starting point. Have a professional review it before you mail it. Send it by certified mail
++            with return receipt, and keep copies of everything.
+           </p>
+         </div>
+       {/if}
++
++      <div class="rounded-md border p-4 text-sm">
++        <p class="mb-2 font-semibold">Free help in Los Angeles</p>
++        <ul class="space-y-1">
++          <li>
++            <b>Legal Aid Foundation of Los Angeles</b>: (800) 399-4529,
++            <a class="underline" href="https://lafla.org" target="_blank" rel="noopener">lafla.org</a>
++          </li>
++          <li>
++            <b>Neighborhood Legal Services of LA County</b>:
++            <a class="underline" href="https://nlsla.org" target="_blank" rel="noopener">nlsla.org</a>
++          </li>
++          <li>
++            <b>211 LA</b>: dial 2-1-1 for free credit counseling and legal referrals,
++            <a class="underline" href="https://211la.org" target="_blank" rel="noopener">211la.org</a>
++          </li>
++          <li>
++            <b>Identity theft</b>: (877) 438-4338,
++            <a class="underline" href="https://www.identitytheft.gov" target="_blank" rel="noopener"
++              >IdentityTheft.gov</a
++            >
++          </li>
++          <li>
++            <b>Bureau or company not fixing it?</b> File a complaint with the CFPB:
++            <a class="underline" href="https://www.consumerfinance.gov/complaint/" target="_blank" rel="noopener"
++              >consumerfinance.gov/complaint</a
++            >
++          </li>
++        </ul>
++      </div>
+     </Card.Content>
+   </Card.Root>
+ 
+@@ -478,6 +670,10 @@
+             {/each}
+           </tbody>
+         </table>
++        <p class="text-muted-foreground mt-2 text-xs">
++          We keep only the letter type, who it went to, the company, last 4 digits and reason. No names, addresses or ID
++          numbers.
++        </p>
+       </Card.Content>
+     </Card.Root>
+   {/if}
+diff --git a/apps/dashboard/src/lib/features/scrybe/ocr.ts b/apps/dashboard/src/lib/features/scrybe/ocr.ts
+new file mode 100644
+index 0000000..42c3ef2
+--- /dev/null
++++ b/apps/dashboard/src/lib/features/scrybe/ocr.ts
+@@ -0,0 +1,150 @@
++// In-browser document scanning for the Dispute Helper.
++// Everything here runs on the person's own device: the original file is never uploaded.
++// OCR files are served from our own site (/scrybe/ocr), so no outside service is contacted.
++import { findInLine } from '@cio/utils/scrybe';
++
++export type Box = { x0: number; y0: number; x1: number; y1: number; type: string };
++
++const OCR = '/scrybe/ocr';
++const MAX_W = 2000;
++const MAX_H = 2600;
++const MAX_PAGES = 10;
++
++type TWorker = { recognize: (img: unknown, o?: unknown, out?: unknown) => Promise<{ data: any }> };
++let workerP: Promise<TWorker> | null = null;
++function getWorker() {
++  workerP ??= (async () => {
++    const { createWorker } = await import('tesseract.js');
++    return (await createWorker('eng', 1, {
++      workerPath: `${OCR}/worker.min.js`,
++      corePath: OCR,
++      langPath: OCR,
++      gzip: true,
++      workerBlobURL: false
++    })) as unknown as TWorker;
++  })();
++  return workerP;
++}
++
++function fit(w: number, h: number) {
++  const s = Math.min(1, MAX_W / w, MAX_H / h);
++  return { w: Math.round(w * s), h: Math.round(h * s) };
++}
++
++function whiteCanvas(w: number, h: number) {
++  const c = document.createElement('canvas');
++  c.width = w;
++  c.height = h;
++  const ctx = c.getContext('2d')!;
++  ctx.fillStyle = '#fff';
++  ctx.fillRect(0, 0, w, h);
++  return { c, ctx };
++}
++
++/** Turn a photo or PDF into page canvases (max 10 pages), on this device. */
++export async function fileToPages(file: File): Promise<HTMLCanvasElement[]> {
++  if (file.type === 'application/pdf') {
++    const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
++    pdfjs.GlobalWorkerOptions.workerSrc = `${OCR}/pdf.worker.min.mjs`;
++    const doc = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()), isEvalSupported: false })
++      .promise;
++    const out: HTMLCanvasElement[] = [];
++    for (let n = 1; n <= Math.min(doc.numPages, MAX_PAGES); n++) {
++      const page = await doc.getPage(n);
++      const base = page.getViewport({ scale: 1 });
++      const { w } = fit(base.width * 2.5, base.height * 2.5);
++      const viewport = page.getViewport({ scale: w / base.width });
++      const { c, ctx } = whiteCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
++      await page.render({ canvasContext: ctx, viewport }).promise;
++      out.push(c);
++    }
++    return out;
++  }
++  const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' } as ImageBitmapOptions);
++  const { w, h } = fit(bmp.width, bmp.height);
++  const { c, ctx } = whiteCanvas(w, h);
++  ctx.drawImage(bmp, 0, 0, w, h);
++  bmp.close();
++  return [c];
++}
++
++/** OCR one page and return boxes around anything that looks private. */
++export async function detect(canvas: HTMLCanvasElement, skipCovered = false): Promise<Box[]> {
++  const worker = await getWorker();
++  const { data } = await worker.recognize(canvas, {}, { blocks: true });
++  type W = { text: string; bbox: { x0: number; y0: number; x1: number; y1: number } };
++  const lines: { words: W[] }[] = (data.blocks ?? []).flatMap((b: any) => b.paragraphs.flatMap((p: any) => p.lines));
++  const boxes: Box[] = [];
++  for (const line of lines) {
++    let text = '';
++    const starts: number[] = [];
++    for (const w of line.words) {
++      starts.push(text.length ? text.length + 1 : 0);
++      text += (text.length ? ' ' : '') + w.text;
++    }
++    for (const s of findInLine(text)) {
++      const hit = line.words.filter((w, i) => starts[i] < s.end && starts[i] + w.text.length > s.start);
++      if (!hit.length) continue;
++      boxes.push({
++        type: s.type,
++        x0: Math.min(...hit.map((w) => w.bbox.x0)) - 6,
++        y0: Math.min(...hit.map((w) => w.bbox.y0)) - 6,
++        x1: Math.max(...hit.map((w) => w.bbox.x1)) + 6,
++        y1: Math.max(...hit.map((w) => w.bbox.y1)) + 6
++      });
++    }
++  }
++  const ctx = canvas.getContext('2d')!;
++  // On a covered copy, a black bar next to a label is already safe; only flag what is still readable.
++  const stillVisible = (b: Box) => {
++    if (!skipCovered) return true;
++    const x = Math.max(0, Math.round(b.x0 + 6));
++    const y = Math.max(0, Math.round(b.y0 + 6));
++    const w = Math.max(1, Math.min(canvas.width - x, Math.round(b.x1 - b.x0 - 12)));
++    const h = Math.max(1, Math.min(canvas.height - y, Math.round(b.y1 - b.y0 - 12)));
++    const px = ctx.getImageData(x, y, w, h).data;
++    let dark = 0;
++    for (let k = 0; k < px.length; k += 4) if (px[k] + px[k + 1] + px[k + 2] < 180) dark++;
++    return dark / (px.length / 4) < 0.7;
++  };
++  return boxes
++    .filter(stillVisible)
++    .filter(
++      (b, i, boxes) =>
++        !boxes.some(
++          (o, j) =>
++            j !== i &&
++            o.x0 <= b.x0 &&
++            o.y0 <= b.y0 &&
++            o.x1 >= b.x1 &&
++            o.y1 >= b.y1 &&
++            (j < i || o.x1 - o.x0 > b.x1 - b.x0)
++        )
++    );
++}
++
++/** Copy a page and burn solid black boxes into the copy. */
++export function cover(src: HTMLCanvasElement, boxes: Omit<Box, 'type'>[]) {
++  const { c, ctx } = whiteCanvas(src.width, src.height);
++  ctx.drawImage(src, 0, 0);
++  ctx.fillStyle = '#000';
++  for (const b of boxes) ctx.fillRect(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0);
++  return c;
++}
++
++export const toBlob = (c: HTMLCanvasElement) =>
++  new Promise<Blob>((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error('Could not draw page'))), 'image/png'));
++
++/** One PNG for a single page, or an image-only PDF for several. */
++export async function coveredFile(pages: HTMLCanvasElement[], name: string) {
++  if (pages.length === 1) return new File([await toBlob(pages[0])], `${name} (covered).png`, { type: 'image/png' });
++  const { PDFDocument } = await import('pdf-lib');
++  const pdf = await PDFDocument.create();
++  for (const c of pages) {
++    const img = await pdf.embedPng(await (await toBlob(c)).arrayBuffer());
++    const w = img.width / 2.5;
++    const h = img.height / 2.5;
++    pdf.addPage([w, h]).drawImage(img, { x: 0, y: 0, width: w, height: h });
++  }
++  return new File([await pdf.save()], `${name} (covered).pdf`, { type: 'application/pdf' });
++}
+diff --git a/packages/utils/package.json b/packages/utils/package.json
+index 33ad855..3f509e7 100644
+--- a/packages/utils/package.json
++++ b/packages/utils/package.json
+@@ -88,6 +88,10 @@
+     "./lms": {
+       "types": "./dist/lms/index.d.ts",
+       "default": "./dist/lms/index.js"
++    },
++    "./scrybe": {
++      "types": "./dist/scrybe/index.d.ts",
++      "default": "./dist/scrybe/index.js"
+     }
+   },
+   "scripts": {
+diff --git a/packages/utils/src/scrybe/index.ts b/packages/utils/src/scrybe/index.ts
+new file mode 100644
+index 0000000..262ea3e
+--- /dev/null
++++ b/packages/utils/src/scrybe/index.ts
+@@ -0,0 +1,76 @@
++/**
++ * Scrybe PII rules, shared by the browser (redaction before upload), the API (second check on save)
++ * and the dispute letter fields (block identifying numbers in free text).
++ */
++
++export type PiiSpan = { type: string; start: number; end: number };
++
++const luhn = (digits: string) => {
++  let sum = 0;
++  for (let i = 0; i < digits.length; i++) {
++    let n = Number(digits[digits.length - 1 - i]);
++    if (i % 2) n = n * 2 > 9 ? n * 2 - 9 : n * 2;
++    sum += n;
++  }
++  return digits.length >= 13 && sum % 10 === 0;
++};
++
++function spans(line: string, re: RegExp): [number, number][] {
++  const out: [number, number][] = [];
++  for (const m of line.matchAll(re)) out.push([m.index!, m.index! + m[0].length]);
++  return out;
++}
++
++/** Rules for one line of OCR text from a document. Each returns [start, end) spans to cover. */
++export const DOCUMENT_RULES: { type: string; test: (line: string) => [number, number][] }[] = [
++  { type: 'SSN', test: (l) => spans(l, /\b\d{3}[- ]\d{2}[- ]\d{4}\b|(?<=SSN\D{0,6})\b\d{9}\b/gi) },
++  {
++    type: 'Card number',
++    test: (l) => spans(l, /\b\d(?:[ -]?\d){12,18}\b/g).filter(([a, b]) => luhn(l.slice(a, b).replace(/\D/g, '')))
++  },
++  { type: 'Card number', test: (l) => spans(l, /\b\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{1,4}\b/g) },
++  {
++    type: 'Account number',
++    test: (l) => {
++      const m = l.match(/\b(card|acct|account|routing|policy|member id|member #|loan)\b[^:#]*[:#]\s*/i);
++      return m && m.index! + m[0].length < l.length ? [[m.index! + m[0].length, l.length]] : [];
++    }
++  },
++  { type: 'Email', test: (l) => spans(l, /[\w.+-]+@[\w-]+\.[\w.]+/g) },
++  { type: 'Phone', test: (l) => spans(l, /(?:\(\d{3}\)\s?|\b\d{3}[-. ])\d{3}[-. ]\d{4}\b/g) },
++  { type: 'ID number', test: (l) => spans(l, /\b[A-Z]\d{7,8}\b/g) },
++  { type: 'Account number', test: (l) => spans(l, /\b\d{6,}\b/g) },
++  {
++    type: 'Birthdate',
++    test: (l) => (/birth|dob|born/i.test(l) ? spans(l, /\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b/g) : [])
++  },
++  {
++    type: 'Name or address',
++    test: (l) => {
++      const m = l.match(/^\s*(name|full name|address|street|mailing address|patient|member name)\s*[:#]\s*/i);
++      return m && m[0].length < l.length ? [[m[0].length, l.length]] : [];
++    }
++  }
++];
++
++export function findInLine(line: string): PiiSpan[] {
++  const out: PiiSpan[] = [];
++  for (const r of DOCUMENT_RULES) for (const [start, end] of r.test(line)) out.push({ type: r.type, start, end });
++  return out;
++}
++
++/**
++ * Free-text check for letter fields. Returns the kinds of identifying info found (empty = OK).
++ * Last 4 digits are fine; full numbers, SSNs, emails and phone numbers are not.
++ */
++export function piiInText(text: string): string[] {
++  const t = text ?? '';
++  const found = new Set<string>();
++  if (/\b\d{3}[- ]?\d{2}[- ]?\d{4}\b/.test(t)) found.add('a Social Security number');
++  if (/\b\d(?:[ -]?\d){12,18}\b/.test(t)) found.add('a card number');
++  if (/\d{7,}/.test(t.replace(/[ -]/g, ''))) found.add('a full account number');
++  if (/[\w.+-]+@[\w-]+\.[\w.]+/.test(t)) found.add('an email address');
++  if (/(?:\(\d{3}\)\s?|\b\d{3}[-. ])\d{3}[-. ]\d{4}\b/.test(t)) found.add('a phone number');
++  if (/\b(dob|date of birth|born)\b/i.test(t) && /\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b/.test(t)) found.add('a birthdate');
++  return [...found];
++}
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 7b52239..03b1710 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -118,12 +118,18 @@ importers:
+       '@modelcontextprotocol/sdk':
+         specifier: ^1.27.1
+         version: 1.30.0(zod@4.2.1)
++      '@napi-rs/canvas':
++        specifier: 0.1.65
++        version: 0.1.65
+       '@scalar/hono-api-reference':
+         specifier: ^0.9.18
+         version: 0.9.30(hono@4.11.3)
+       '@sentry/node':
+         specifier: ^10.53.1
+         version: 10.53.1
++      '@tesseract.js-data/eng':
++        specifier: 1.0.0
++        version: 1.0.0
+       ai:
+         specifier: ^6.0.158
+         version: 6.0.158(zod@4.2.1)
+@@ -160,6 +166,18 @@ importers:
+       nanoid:
+         specifier: ^5.1.5
+         version: 5.1.6
++      pdf-lib:
++        specifier: 1.17.1
++        version: 1.17.1
++      pdfjs-dist:
++        specifier: 4.10.38
++        version: 4.10.38
++      sharp:
++        specifier: 0.34.5
++        version: 0.34.5
++      tesseract.js:
++        specifier: 5.1.1
++        version: 5.1.1(encoding@0.1.13)
+       tldts:
+         specifier: ^6.1.86
+         version: 6.1.86
+@@ -372,6 +390,9 @@ importers:
+       '@tailwindcss/postcss':
+         specifier: ^4.1.17
+         version: 4.1.18
++      '@tesseract.js-data/eng':
++        specifier: 1.0.0
++        version: 1.0.0
+       '@types/pluralize':
+         specifier: 0.0.30
+         version: 0.0.30
+@@ -459,6 +480,12 @@ importers:
+       papaparse:
+         specifier: ^5.4.1
+         version: 5.5.3
++      pdf-lib:
++        specifier: 1.17.1
++        version: 1.17.1
++      pdfjs-dist:
++        specifier: 4.10.38
++        version: 4.10.38
+       pluralize:
+         specifier: ^8.0.0
+         version: 8.0.0
+@@ -486,6 +513,12 @@ importers:
+       sveltekit-i18n:
+         specifier: ^2.4.2
+         version: 2.4.2(svelte@5.56.9(@typescript-eslint/types@8.50.1))
++      tesseract.js:
++        specifier: 5.1.1
++        version: 5.1.1(encoding@0.1.13)
++      tesseract.js-core:
++        specifier: 5.1.1
++        version: 5.1.1
+       tldts:
+         specifier: ^6.1.41
+         version: 6.1.86
+@@ -636,13 +669,13 @@ importers:
+     dependencies:
+       '@astrojs/mdx':
+         specifier: 7.0.3
+-        version: 7.0.3(@astrojs/markdown-satteri@0.4.1)(astro@7.0.9(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(rollup@4.54.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))
++        version: 7.0.3(@astrojs/markdown-satteri@0.4.1)(astro@7.0.9(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(rollup@4.54.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))
+       '@cio/utils':
+         specifier: workspace:*
+         version: link:../../packages/utils
+       '@scalar/astro':
+         specifier: 0.4.9
+-        version: 0.4.9(astro@7.0.9(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(rollup@4.54.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))
++        version: 0.4.9(astro@7.0.9(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(rollup@4.54.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))
+       '@shikijs/twoslash':
+         specifier: 4.3.1
+         version: 4.3.1(typescript@5.9.3)
+@@ -654,10 +687,10 @@ importers:
+         version: 4.1.18(vite@8.1.4(@types/node@24.10.4)(esbuild@0.28.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))
+       astro:
+         specifier: 7.0.9
+-        version: 7.0.9(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(rollup@4.54.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)
++        version: 7.0.9(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(rollup@4.54.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)
+       blume:
+         specifier: 1.6.3
+-        version: 1.6.3(2ce7c5b310d22c3049e7e054fac42a7f)
++        version: 1.6.3(5022bb2372712a0da0e1c633eee8ab71)
+       mermaid:
+         specifier: ^11.16.0
+         version: 11.16.0
+@@ -746,7 +779,7 @@ importers:
+     dependencies:
+       '@astrojs/mdx':
+         specifier: 7.0.3
+-        version: 7.0.3(@astrojs/markdown-satteri@0.3.4)(astro@7.0.9(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(rollup@4.54.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))
++        version: 7.0.3(@astrojs/markdown-satteri@0.3.4)(astro@7.0.9(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(rollup@4.54.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))
+       '@cio/utils':
+         specifier: workspace:*
+         version: link:../../packages/utils
+@@ -758,10 +791,10 @@ importers:
+         version: 4.1.18(vite@8.1.4(@types/node@24.10.4)(esbuild@0.28.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))
+       astro:
+         specifier: 7.0.9
+-        version: 7.0.9(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(rollup@4.54.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)
++        version: 7.0.9(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(rollup@4.54.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)
+       blume:
+         specifier: 1.6.3
+-        version: 1.6.3(2ce7c5b310d22c3049e7e054fac42a7f)
++        version: 1.6.3(5022bb2372712a0da0e1c633eee8ab71)
+       mermaid:
+         specifier: ^11.16.0
+         version: 11.16.0
+@@ -5337,6 +5370,75 @@ packages:
+     cpu: [x64]
+     os: [win32]
+ 
++  '@napi-rs/canvas-android-arm64@0.1.65':
++    resolution: {integrity: sha512-ZYwqFYEKcT5Zr8lbiaJNJj/poLaeK2TncolY914r+gD2TJNeP7ZqvE7A2SX/1C9MB4E3DQEwm3YhL3WEf0x3MQ==}
++    engines: {node: '>= 10'}
++    cpu: [arm64]
++    os: [android]
++
++  '@napi-rs/canvas-darwin-arm64@0.1.65':
++    resolution: {integrity: sha512-Pg1pfiJEyDIsX+V0QaJPRWvXbw5zmWAk3bivFCvt/5pwZb37/sT6E/RqPHT9NnqpDyKW6SriwY9ypjljysUA1Q==}
++    engines: {node: '>= 10'}
++    cpu: [arm64]
++    os: [darwin]
++
++  '@napi-rs/canvas-darwin-x64@0.1.65':
++    resolution: {integrity: sha512-3Tr+/HjdJN7Z/VKIcsxV2DvDIibZCExgfYTgljCkUSFuoI7iNkOE6Dc1Q6j212EB9PeO8KmfrViBqHYT6IwWkA==}
++    engines: {node: '>= 10'}
++    cpu: [x64]
++    os: [darwin]
++
++  '@napi-rs/canvas-linux-arm-gnueabihf@0.1.65':
++    resolution: {integrity: sha512-3KP+dYObH7CVkZMZWwk1WX9jRjL+EKdQtD43H8MOI+illf+dwqLlecdQ4d9bQRIxELKJ8dyPWY4fOp/Ngufrdg==}
++    engines: {node: '>= 10'}
++    cpu: [arm]
++    os: [linux]
++
++  '@napi-rs/canvas-linux-arm64-gnu@0.1.65':
++    resolution: {integrity: sha512-Ka3StKz7Dq7kjTF3nNJCq43UN/VlANS7qGE3dWkn1d+tQNsCRy/wRmyt1TUFzIjRqcTFMQNRbgYq84+53UBA0A==}
++    engines: {node: '>= 10'}
++    cpu: [arm64]
++    os: [linux]
++    libc: [glibc]
++
++  '@napi-rs/canvas-linux-arm64-musl@0.1.65':
++    resolution: {integrity: sha512-O4xMASm2JrmqYoiDyxVWi+z5C14H+oVEag2rZ5iIA67dhWqYZB+iO7wCFpBYRj31JPBR29FOsu6X9zL+DwBFdw==}
++    engines: {node: '>= 10'}
++    cpu: [arm64]
++    os: [linux]
++    libc: [musl]
++
++  '@napi-rs/canvas-linux-riscv64-gnu@0.1.65':
++    resolution: {integrity: sha512-dblWDaA59ZU8bPbkfM+riSke7sFbNZ70LEevUdI5rgiFEUzYUQlU34gSBzemTACj5rCWt1BYeu0GfkLSjNMBSw==}
++    engines: {node: '>= 10'}
++    cpu: [riscv64]
++    os: [linux]
++    libc: [glibc]
++
++  '@napi-rs/canvas-linux-x64-gnu@0.1.65':
++    resolution: {integrity: sha512-wsp+atutw13OJXGU3DDkdngtBDoEg01IuK5xMe0L6VFPV8maGkh17CXze078OD5QJOc6kFyw3DDscMLOPF8+oA==}
++    engines: {node: '>= 10'}
++    cpu: [x64]
++    os: [linux]
++    libc: [glibc]
++
++  '@napi-rs/canvas-linux-x64-musl@0.1.65':
++    resolution: {integrity: sha512-odX+nN+IozWzhdj31INcHz3Iy9+EckNw+VqsZcaUxZOTu7/3FmktRNI6aC1qe5minZNv1m05YOS1FVf7fvmjlA==}
++    engines: {node: '>= 10'}
++    cpu: [x64]
++    os: [linux]
++    libc: [musl]
++
++  '@napi-rs/canvas-win32-x64-msvc@0.1.65':
++    resolution: {integrity: sha512-RZQX3luWnlNWgdMnLMQ1hyfQraeAn9lnxWWVCHuUM4tAWEV8UDdeb7cMwmJW7eyt8kAosmjeHt3cylQMHOxGFg==}
++    engines: {node: '>= 10'}
++    cpu: [x64]
++    os: [win32]
++
++  '@napi-rs/canvas@0.1.65':
++    resolution: {integrity: sha512-YcFhXQcp+b2d38zFOJNbpyPHnIL7KAEkhJQ+UeeKI5IpE9B8Cpf/M6RiHPQXSsSqnYbrfFylnW49dyh2oeSblQ==}
++    engines: {node: '>= 10'}
++
+   '@napi-rs/wasm-runtime@1.1.6':
+     resolution: {integrity: sha512-ZLv/JdUfkvOy9eCnnBaGfiO+XimbjebAeO+MRQqD/B+FR1tnRN0tpKSJHRbE8sFfS6aqsXZ67TQjfwfsxULVbg==}
+     peerDependencies:
+@@ -5836,6 +5938,12 @@ packages:
+     resolution: {integrity: sha512-dfUnCxiN9H4ap84DvD2ubjw+3vUNpstxa0TneY/Paat8a3R4uQZDLSvWjmznAY/DoahqTHl9V46HF/Zs3F29pg==}
+     engines: {node: '>= 10.0.0'}
+ 
++  '@pdf-lib/standard-fonts@1.0.0':
++    resolution: {integrity: sha512-hU30BK9IUN/su0Mn9VdlVKsWBS6GyhVfqjwl1FjZN4TxP6cCw0jP2w7V3Hf5uX7M0AZJ16vey9yE0ny7Sa59ZA==}
++
++  '@pdf-lib/upng@1.0.1':
++    resolution: {integrity: sha512-dQK2FUMQtowVP00mtIksrlZhdFXQZPC+taih1q4CvPZ5vqdxR/LKBaFg0oAfzd1GlHZXXSPdQfzQnt+ViGvEIQ==}
++
+   '@pierre/diffs@1.4.1':
+     resolution: {integrity: sha512-rzvY9FeeYdGtVcErjNsW6tnrjpMb0DvGtgCFNuMoYT8wufE+gO1ZXAzKAc2VPRBS3Rl5HELEQ38WDlis4qZHkQ==}
+     peerDependencies:
+@@ -6954,7 +7062,9 @@ packages:
+   '@smithy/smithy-client@4.10.2':
+     resolution: {integrity: sha512-D5z79xQWpgrGpAHb054Fn2CCTQZpog7JELbVQ6XAvXs5MNKWf28U9gzSBlJkOyMl9LA1TZEjRtwvGXfP0Sl90g==}
+     engines: {node: '>=18.0.0'}
+-    deprecated: Deprecated due to a bug in custom logger data redaction. See https://github.com/aws/aws-sdk-js-v3/issues/8393.
++    deprecated: |-
++      Deprecated due to a bug in custom logger data redaction. Upgrade to the latest version. If you used a custom logger with
++        this version, review your logs and rotate any credentials or other secrets. See https://github.com/aws/aws-sdk-js-v3/issues/8393.
+ 
+   '@smithy/types@4.11.0':
+     resolution: {integrity: sha512-mlrmL0DRDVe3mNrjTcVcZEgkFmufITfUAPBEA+AHYiIeYyJebso/He1qLbP3PssRe22KUzLRpQSdBPbXdgZ2VA==}
+@@ -8104,6 +8214,9 @@ packages:
+     resolution: {integrity: sha512-CJrWtr6L9TVzEImm9S7dQINx+xJcYP/aDkIi6gnaWtIgbZs1pnzsE0yJc2noqXZ+yAOqLx3TBGpBEs9tS0P9/A==}
+     engines: {node: '>=12'}
+ 
++  '@tesseract.js-data/eng@1.0.0':
++    resolution: {integrity: sha512-mbTumm6KQPUHyzTPQaF3ObXYnx0SqqfV2nabqFVQBwD6Kl7PhGSLSzOlfFTWy0P3BjghaSKA2W9GB19Jk+ZcTg==}
++
+   '@testing-library/dom@10.4.0':
+     resolution: {integrity: sha512-pemlzrSESWbdAloYml3bAJMEfNh1Z7EduzqPKprCH5S341frlpYnUEW0H72dLxa6IsYr+mPno20GiSm+h9dEdQ==}
+     engines: {node: '>=18'}
+@@ -9554,6 +9667,9 @@ packages:
+       typesense:
+         optional: true
+ 
++  bmp-js@0.1.0:
++    resolution: {integrity: sha512-vHdS19CnY3hwiNdkaqk93DvjVLfbEcI8mys4UjuWrlX1haDmroo8o4xCzh4wD6DGV6HxRCyauwhHRqMTfERtjw==}
++
+   body-parser@1.20.4:
+     resolution: {integrity: sha512-ZTgYYLMOXY9qKU/57FAo8F+HA2dGX7bqGc71txDRC1rS4frdFI5R7NhluHxH6M0YItAP0sHB4uqAOcYKxO6uGA==}
+     engines: {node: '>= 0.8', npm: 1.2.8000 || >= 1.4.16}
+@@ -11724,6 +11840,9 @@ packages:
+     resolution: {integrity: sha512-im9DjEDQ55s9fL4EYzOAv0yMqmMBSZp6G0VvFyTMPKWxiSBHUj9NW/qqLmXUwXrrM7AvqSlTCfvqRb0cM8yYqw==}
+     engines: {node: '>=0.10.0'}
+ 
++  idb-keyval@6.3.0:
++    resolution: {integrity: sha512-um+2dgAWmYsu615EXpWVwSmapJhON0G43t3Ka/EVaohzPQXSMqKEqeDK/oIW3Ow+BXaF2PvSc+oBTFp793A5Ow==}
++
+   ignore@4.0.6:
+     resolution: {integrity: sha512-cyFDKrqc/YdcWFniJhzI42+AzS+gNwmUzOSFcRCQYwySuBBBy/KjuxWLZ/FHEH6Moq1NizMOBWyTcv8O4OZIMg==}
+     engines: {node: '>= 4'}
+@@ -11739,6 +11858,7 @@ packages:
+   image-size@2.0.2:
+     resolution: {integrity: sha512-IRqXKlaXwgSMAMtpNzZa1ZAe8m+Sa1770Dhk8VkSsP9LS+iHD62Zd8FQKs8fbPiagBE7BzoFX23cxFnwshpV6w==}
+     engines: {node: '>=16.x'}
++    deprecated: Use latest 2.x please
+     hasBin: true
+ 
+   immediate@3.0.6:
+@@ -11890,6 +12010,9 @@ packages:
+     resolution: {integrity: sha512-+XSoyS05OdBbhFuELhgTCpFNHkpBOJqtsZfUFFpe5QTw+9Sjbh8zitxhQkYAo6wV7e1Vb8cAPvpCk9jGam/82g==}
+     engines: {node: '>= 0.4'}
+ 
++  is-electron@2.2.2:
++    resolution: {integrity: sha512-FO/Rhvz5tuw4MCWkpMzHFKWD2LsfHzIb7i6MdPYZ/KW7AlxawyLkqdy+jPZP1WubqEADE3O4FUENlJHDfQASRg==}
++
+   is-extendable@0.1.1:
+     resolution: {integrity: sha512-5BMULNob1vgFX6EjQw5izWDxrecWK9AM72rugNr0TFldMOi0fj6Jk+zeKIt0xGj4cEfQIJth4w3OKWOJ4f+AFw==}
+     engines: {node: '>=0.10.0'}
+@@ -12019,6 +12142,9 @@ packages:
+   is-unsafe@2.0.2:
+     resolution: {integrity: sha512-HgbIHPBH0KHHCcjLfGsCvhtPTVxjaAZlXjwdz7/GQC40SjSe4sfQsar8J5VFo8JOSbarkpV0OLG95bbaNd9aAQ==}
+ 
++  is-url@1.2.4:
++    resolution: {integrity: sha512-ITvGim8FhRiYe4IQ5uHSkj7pVaPDrCTkNd3yq3cV7iZAcJdHTUMPMEHcqSOy9xZ9qFenQCvi+2wjH9a1nXqHww==}
++
+   is-valid-domain@0.1.6:
+     resolution: {integrity: sha512-ZKtq737eFkZr71At8NxOFcP9O1K89gW3DkdrGMpp1upr/ueWjj+Weh4l9AI4rN0Gt8W2M1w7jrG2b/Yv83Ljpg==}
+ 
+@@ -13363,6 +13489,10 @@ packages:
+   openapi-types@12.1.3:
+     resolution: {integrity: sha512-N4YtSYJqghVu4iek2ZUvcN/0aqH1kRDuNqzcycDxhOUpg7GdvLa2F3DgS6yBNhInhv2r/6I0Flkn7CqL8+nIcw==}
+ 
++  opencollective-postinstall@2.0.3:
++    resolution: {integrity: sha512-8AV/sCtuzUeTo8gQK5qDZzARrulB3egtLzFgteqB2tcT4Mw7B8Kt7JcDHmltjz6FOAHsvTevk70gZEbhM4ZS9Q==}
++    hasBin: true
++
+   option@0.2.4:
+     resolution: {integrity: sha512-pkEqbDyl8ou5cpq+VsnQbe/WlEy5qS7xPzMS1U55OCG9KPvwFD46zDbxQIj3egJSFc3D+XhYOPUzz49zQAVy7A==}
+ 
+@@ -13587,10 +13717,17 @@ packages:
+     resolution: {integrity: sha512-//nshmD55c46FuFw26xV/xFAaB5HF9Xdap7HJBBnrKdAd6/GxDBaNA1870O79+9ueg61cZLSVc+OaFlfmObYVQ==}
+     engines: {node: '>= 14.16'}
+ 
++  pdf-lib@1.17.1:
++    resolution: {integrity: sha512-V/mpyJAoTsN4cnP31vc0wfNA1+p20evqqnap0KLoRUN0Yk/p3wN52DOEsL4oBFcLdb76hlpKPtzJIgo67j/XLw==}
++
+   pdf-parse@1.1.4:
+     resolution: {integrity: sha512-XRIRcLgk6ZnUbsHsYXExMw+krrPE81hJ6FQPLdBNhhBefqIQKXu/WeTgNBGSwPrfU0v+UCEwn7AoAUOsVKHFvQ==}
+     engines: {node: '>=6.8.1'}
+ 
++  pdfjs-dist@4.10.38:
++    resolution: {integrity: sha512-/Y3fcFrXEAsMjJXeL9J8+ZG9U01LbuWaYypvDW2ycW1jL269L3js3DVBjDJ0Up9Np1uqDXsDrRihHANhZOlwdQ==}
++    engines: {node: '>=20'}
++
+   perfect-debounce@2.1.0:
+     resolution: {integrity: sha512-LjgdTytVFXeUgtHZr9WYViYSM/g8MkcTPYDlPa3cDqMirHjKiSZPYd6DoL7pK8AJQr+uWkQvCjHNdiMqsrJs+g==}
+ 
+@@ -15203,6 +15340,12 @@ packages:
+     resolution: {integrity: sha512-9FcyK4PA6+WbzlTM9WhQm6vB5W7cP7dUiPsv1g7YDwEQnQ1CGpK3MGlKk/ITVWMk05kHZuBhmVhiv8LZoy/PFQ==}
+     engines: {node: '>=18'}
+ 
++  tesseract.js-core@5.1.1:
++    resolution: {integrity: sha512-KX3bYSU5iGcO1XJa+QGPbi+Zjo2qq6eBhNjSGR5E5q0JtzkoipJKOUQD7ph8kFyteCEfEQ0maWLu8MCXtvX5uQ==}
++
++  tesseract.js@5.1.1:
++    resolution: {integrity: sha512-lzVl/Ar3P3zhpUT31NjqeCo1f+D5+YfpZ5J62eo2S14QNVOmHBTtbchHm/YAbOOOzCegFnKf4B3Qih9LuldcYQ==}
++
+   test-exclude@6.0.0:
+     resolution: {integrity: sha512-cAGWPIyOHU6zlmg88jwm7VRyXnMN7iV68OGAbYDk/Mh/xC/pzVPlQtY6ngoIH/5/tciuhGfvESU8GrHrcxD56w==}
+     engines: {node: '>=8'}
+@@ -16236,6 +16379,9 @@ packages:
+     engines: {node: '>=12.0.0'}
+     hasBin: true
+ 
++  wasm-feature-detect@1.9.0:
++    resolution: {integrity: sha512-zonE+xlIIYtxPy++L24ow0hAD8CICb4+FgPyROd3buyXIqsJvUEDkBgfCCoXOd1Hu3DUr0GOfnPIdcGV+YpNaA==}
++
+   weakmap-polyfill@2.0.4:
+     resolution: {integrity: sha512-ZzxBf288iALJseijWelmECm/1x7ZwQn3sMYIkDr2VvZp7r6SEKuT8D0O9Wiq6L9Nl5mazrOMcmiZE/2NCenaxw==}
+     engines: {node: '>=8.10.0'}
+@@ -16558,6 +16704,9 @@ packages:
+   zimmerframe@1.1.4:
+     resolution: {integrity: sha512-B58NGBEoc8Y9MWWCQGl/gq9xBCe4IiKM0a2x7GZdQKOW5Exr8S1W24J6OgM1njK8xCRGvAJIL/MxXHf6SkmQKQ==}
+ 
++  zlibjs@0.3.1:
++    resolution: {integrity: sha512-+J9RrgTKOmlxFSDHo0pI1xM6BLVUv+o0ZT9ANtCxGkjIVCCUdx9alUF8Gm+dGLKbkkkidWIHFDZHDMpfITt4+w==}
++
+   zod-openapi@5.4.5:
+     resolution: {integrity: sha512-DVLBNsnggh8k/Yq7qp+NeQCH6JuLIyGzUQWA1wN5+7DpQJSwC7WYR/2lE6uQDmGcS/X6l4tUyYFpeG4nk3nOpA==}
+     engines: {node: '>=20'}
+@@ -16936,13 +17085,13 @@ snapshots:
+       github-slugger: 2.0.0
+       satteri: 0.10.5
+ 
+-  '@astrojs/mdx@7.0.3(@astrojs/markdown-satteri@0.3.4)(astro@7.0.9(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(rollup@4.54.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))':
++  '@astrojs/mdx@7.0.3(@astrojs/markdown-satteri@0.3.4)(astro@7.0.9(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(rollup@4.54.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))':
+     dependencies:
+       '@astrojs/internal-helpers': 0.10.1
+       '@astrojs/markdown-remark': 7.2.1
+       '@mdx-js/mdx': 3.1.1
+       acorn: 8.17.0
+-      astro: 7.0.9(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(rollup@4.54.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)
++      astro: 7.0.9(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(rollup@4.54.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)
+       es-module-lexer: 2.3.1
+       estree-util-visit: 2.0.0
+       hast-util-to-html: 9.0.5
+@@ -16958,13 +17107,13 @@ snapshots:
+     transitivePeerDependencies:
+       - supports-color
+ 
+-  '@astrojs/mdx@7.0.3(@astrojs/markdown-satteri@0.4.1)(astro@7.0.9(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(rollup@4.54.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))':
++  '@astrojs/mdx@7.0.3(@astrojs/markdown-satteri@0.4.1)(astro@7.0.9(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(rollup@4.54.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))':
+     dependencies:
+       '@astrojs/internal-helpers': 0.10.1
+       '@astrojs/markdown-remark': 7.2.1
+       '@mdx-js/mdx': 3.1.1
+       acorn: 8.17.0
+-      astro: 7.0.9(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(rollup@4.54.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)
++      astro: 7.0.9(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(rollup@4.54.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)
+       es-module-lexer: 2.3.1
+       estree-util-visit: 2.0.0
+       hast-util-to-html: 9.0.5
+@@ -16980,17 +17129,17 @@ snapshots:
+     transitivePeerDependencies:
+       - supports-color
+ 
+-  '@astrojs/mdx@8.0.1(@astrojs/markdown-satteri@0.4.1)(astro@7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))':
++  '@astrojs/mdx@8.0.1(@astrojs/markdown-satteri@0.4.1)(astro@7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))':
+     dependencies:
+       '@astrojs/internal-helpers': 0.11.0
+       '@astrojs/markdown-satteri': 0.4.1
+-      astro: 7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)
++      astro: 7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)
+       es-module-lexer: 2.3.1
+ 
+-  '@astrojs/node@11.1.5(astro@7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))':
++  '@astrojs/node@11.1.5(astro@7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))':
+     dependencies:
+       '@astrojs/internal-helpers': 0.11.0
+-      astro: 7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)
++      astro: 7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)
+       send: 1.2.1
+       server-destroy: 1.0.1
+     transitivePeerDependencies:
+@@ -17033,14 +17182,14 @@ snapshots:
+       is-docker: 4.0.0
+       package-manager-detector: 1.7.0
+ 
+-  '@astrojs/vercel@11.0.10(@aws-sdk/credential-provider-web-identity@3.958.0)(@sveltejs/kit@2.49.2(@opentelemetry/api@1.9.1)(@sveltejs/vite-plugin-svelte@6.2.1(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@8.1.4(@types/node@24.10.4)(esbuild@0.28.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)))(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@8.1.4(@types/node@24.10.4)(esbuild@0.28.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)))(astro@7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))(encoding@0.1.13)(react@19.3.0)(rollup@4.54.0)(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vue@3.5.26(typescript@5.9.3))(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6))':
++  '@astrojs/vercel@11.0.10(@aws-sdk/credential-provider-web-identity@3.958.0)(@sveltejs/kit@2.49.2(@opentelemetry/api@1.9.1)(@sveltejs/vite-plugin-svelte@6.2.1(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@8.1.4(@types/node@24.10.4)(esbuild@0.28.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)))(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@8.1.4(@types/node@24.10.4)(esbuild@0.28.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)))(astro@7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))(encoding@0.1.13)(react@19.3.0)(rollup@4.54.0)(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vue@3.5.26(typescript@5.9.3))(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6))':
+     dependencies:
+       '@astrojs/internal-helpers': 0.11.0
+       '@vercel/analytics': 2.0.1(@sveltejs/kit@2.49.2(@opentelemetry/api@1.9.1)(@sveltejs/vite-plugin-svelte@6.2.1(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@8.1.4(@types/node@24.10.4)(esbuild@0.28.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)))(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@8.1.4(@types/node@24.10.4)(esbuild@0.28.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)))(react@19.3.0)(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vue@3.5.26(typescript@5.9.3))
+       '@vercel/functions': 3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6))
+       '@vercel/nft': 1.10.2(encoding@0.1.13)(rollup@4.54.0)
+       '@vercel/routing-utils': 6.5.0
+-      astro: 7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)
++      astro: 7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)
+       esbuild: 0.28.1
+       tinyglobby: 0.2.17
+     transitivePeerDependencies:
+@@ -19929,7 +20078,7 @@ snapshots:
+ 
+   '@img/sharp-wasm32@0.33.5':
+     dependencies:
+-      '@emnapi/runtime': 1.11.1
++      '@emnapi/runtime': 1.11.3
+     optional: true
+ 
+   '@img/sharp-wasm32@0.34.5':
+@@ -20320,6 +20469,49 @@ snapshots:
+   '@msgpackr-extract/msgpackr-extract-win32-x64@3.0.3':
+     optional: true
+ 
++  '@napi-rs/canvas-android-arm64@0.1.65':
++    optional: true
++
++  '@napi-rs/canvas-darwin-arm64@0.1.65':
++    optional: true
++
++  '@napi-rs/canvas-darwin-x64@0.1.65':
++    optional: true
++
++  '@napi-rs/canvas-linux-arm-gnueabihf@0.1.65':
++    optional: true
++
++  '@napi-rs/canvas-linux-arm64-gnu@0.1.65':
++    optional: true
++
++  '@napi-rs/canvas-linux-arm64-musl@0.1.65':
++    optional: true
++
++  '@napi-rs/canvas-linux-riscv64-gnu@0.1.65':
++    optional: true
++
++  '@napi-rs/canvas-linux-x64-gnu@0.1.65':
++    optional: true
++
++  '@napi-rs/canvas-linux-x64-musl@0.1.65':
++    optional: true
++
++  '@napi-rs/canvas-win32-x64-msvc@0.1.65':
++    optional: true
++
++  '@napi-rs/canvas@0.1.65':
++    optionalDependencies:
++      '@napi-rs/canvas-android-arm64': 0.1.65
++      '@napi-rs/canvas-darwin-arm64': 0.1.65
++      '@napi-rs/canvas-darwin-x64': 0.1.65
++      '@napi-rs/canvas-linux-arm-gnueabihf': 0.1.65
++      '@napi-rs/canvas-linux-arm64-gnu': 0.1.65
++      '@napi-rs/canvas-linux-arm64-musl': 0.1.65
++      '@napi-rs/canvas-linux-riscv64-gnu': 0.1.65
++      '@napi-rs/canvas-linux-x64-gnu': 0.1.65
++      '@napi-rs/canvas-linux-x64-musl': 0.1.65
++      '@napi-rs/canvas-win32-x64-msvc': 0.1.65
++
+   '@napi-rs/wasm-runtime@1.1.6(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.1)':
+     dependencies:
+       '@emnapi/core': 1.11.1
+@@ -20773,6 +20965,14 @@ snapshots:
+       '@parcel/watcher-win32-ia32': 2.5.1
+       '@parcel/watcher-win32-x64': 2.5.1
+ 
++  '@pdf-lib/standard-fonts@1.0.0':
++    dependencies:
++      pako: 1.0.11
++
++  '@pdf-lib/upng@1.0.1':
++    dependencies:
++      pako: 1.0.11
++
+   '@pierre/diffs@1.4.1(@shikijs/themes@4.4.3)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
+     dependencies:
+       '@pierre/theme': 2.0.0
+@@ -21229,15 +21429,15 @@ snapshots:
+   '@rollup/rollup-win32-x64-msvc@4.54.0':
+     optional: true
+ 
+-  '@scalar/astro@0.4.18(astro@7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))':
++  '@scalar/astro@0.4.18(astro@7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))':
+     dependencies:
+       '@scalar/client-side-rendering': 0.4.0
+-      astro: 7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)
++      astro: 7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)
+ 
+-  '@scalar/astro@0.4.9(astro@7.0.9(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(rollup@4.54.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))':
++  '@scalar/astro@0.4.9(astro@7.0.9(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(rollup@4.54.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))':
+     dependencies:
+       '@scalar/client-side-rendering': 0.3.2
+-      astro: 7.0.9(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(rollup@4.54.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)
++      astro: 7.0.9(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(rollup@4.54.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)
+ 
+   '@scalar/client-side-rendering@0.3.2':
+     dependencies:
+@@ -22400,7 +22600,7 @@ snapshots:
+       jsdoc-type-pratt-parser: 4.8.0
+       process: 0.11.10
+       recast: 0.23.11
+-      semver: 7.7.4
++      semver: 7.8.5
+       util: 0.12.5
+       ws: 8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)
+     optionalDependencies:
+@@ -23555,6 +23755,8 @@ snapshots:
+   '@tanstack/virtual-file-routes@1.141.0':
+     optional: true
+ 
++  '@tesseract.js-data/eng@1.0.0': {}
++
+   '@testing-library/dom@10.4.0':
+     dependencies:
+       '@babel/code-frame': 7.27.1
+@@ -24309,7 +24511,7 @@ snapshots:
+       globby: 11.1.0
+       is-glob: 4.0.3
+       minimatch: 9.0.3
+-      semver: 7.7.4
++      semver: 7.8.5
+       ts-api-utils: 1.4.3(typescript@5.9.3)
+     optionalDependencies:
+       typescript: 5.9.3
+@@ -24340,7 +24542,7 @@ snapshots:
+       '@typescript-eslint/types': 7.0.1
+       '@typescript-eslint/typescript-estree': 7.0.1(typescript@5.9.3)
+       eslint: 9.39.2(jiti@2.7.0)
+-      semver: 7.7.4
++      semver: 7.8.5
+     transitivePeerDependencies:
+       - supports-color
+       - typescript
+@@ -24982,7 +25184,7 @@ snapshots:
+ 
+   astring@1.9.0: {}
+ 
+-  astro@7.0.9(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(rollup@4.54.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0):
++  astro@7.0.9(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(rollup@4.54.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0):
+     dependencies:
+       '@astrojs/compiler-rs': 0.3.1(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)
+       '@astrojs/internal-helpers': 0.10.1
+@@ -25031,14 +25233,14 @@ snapshots:
+       tinyglobby: 0.2.17
+       ultrahtml: 1.7.0
+       unifont: 0.7.4
+-      unstorage: 1.17.5(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)
++      unstorage: 1.17.5(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)
+       vite: 8.1.4(@types/node@24.10.4)(esbuild@0.28.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)
+       vitefu: 1.1.3(vite@8.1.4(@types/node@24.10.4)(esbuild@0.28.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))
+       xxhash-wasm: 1.1.0
+       yargs-parser: 22.0.0
+       zod: 4.2.1
+     optionalDependencies:
+-      sharp: 0.35.4(@types/node@24.10.4)
++      sharp: 0.34.5
+     transitivePeerDependencies:
+       - '@azure/app-configuration'
+       - '@azure/cosmos'
+@@ -25074,7 +25276,7 @@ snapshots:
+       - uploadthing
+       - yaml
+ 
+-  astro@7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0):
++  astro@7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0):
+     dependencies:
+       '@astrojs/compiler-rs': 0.4.0(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)
+       '@astrojs/internal-helpers': 0.11.0
+@@ -25123,7 +25325,7 @@ snapshots:
+       tinyglobby: 0.2.17
+       ultrahtml: 1.7.0
+       unifont: 0.7.5
+-      unstorage: 1.17.5(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)
++      unstorage: 1.17.5(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)
+       vite: 8.1.4(@types/node@24.10.4)(esbuild@0.28.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)
+       vitefu: 1.1.3(vite@8.1.4(@types/node@24.10.4)(esbuild@0.28.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))
+       xxhash-wasm: 1.1.0
+@@ -25400,14 +25602,14 @@ snapshots:
+ 
+   bluebird@3.4.7: {}
+ 
+-  blume@1.6.3(2ce7c5b310d22c3049e7e054fac42a7f):
++  blume@1.6.3(5022bb2372712a0da0e1c633eee8ab71):
+     dependencies:
+       '@astrojs/check': 0.9.10(prettier@3.8.2)(typescript@6.0.3)
+       '@astrojs/markdown-satteri': 0.4.1
+-      '@astrojs/mdx': 8.0.1(@astrojs/markdown-satteri@0.4.1)(astro@7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))
+-      '@astrojs/node': 11.1.5(astro@7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))
++      '@astrojs/mdx': 8.0.1(@astrojs/markdown-satteri@0.4.1)(astro@7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))
++      '@astrojs/node': 11.1.5(astro@7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))
+       '@astrojs/react': 6.0.5(@types/node@24.10.4)(@types/react-dom@19.2.3(@types/react@19.2.7))(@types/react@19.2.7)(esbuild@0.28.1)(jiti@2.7.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)
+-      '@astrojs/vercel': 11.0.10(@aws-sdk/credential-provider-web-identity@3.958.0)(@sveltejs/kit@2.49.2(@opentelemetry/api@1.9.1)(@sveltejs/vite-plugin-svelte@6.2.1(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@8.1.4(@types/node@24.10.4)(esbuild@0.28.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)))(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@8.1.4(@types/node@24.10.4)(esbuild@0.28.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)))(astro@7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))(encoding@0.1.13)(react@19.3.0)(rollup@4.54.0)(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vue@3.5.26(typescript@5.9.3))(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6))
++      '@astrojs/vercel': 11.0.10(@aws-sdk/credential-provider-web-identity@3.958.0)(@sveltejs/kit@2.49.2(@opentelemetry/api@1.9.1)(@sveltejs/vite-plugin-svelte@6.2.1(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@8.1.4(@types/node@24.10.4)(esbuild@0.28.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)))(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@8.1.4(@types/node@24.10.4)(esbuild@0.28.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)))(astro@7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))(encoding@0.1.13)(react@19.3.0)(rollup@4.54.0)(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vue@3.5.26(typescript@5.9.3))(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6))
+       '@asyncapi/converter': 2.0.2(encoding@0.1.13)
+       '@clack/prompts': 1.7.0
+       '@iconify-json/lucide': 1.2.131
+@@ -25416,7 +25618,7 @@ snapshots:
+       '@modelcontextprotocol/sdk': 1.30.0(zod@4.6.1)
+       '@orama/orama': 3.1.18
+       '@pierre/diffs': 1.4.1(@shikijs/themes@4.4.3)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
+-      '@scalar/astro': 0.4.18(astro@7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))
++      '@scalar/astro': 0.4.18(astro@7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0))
+       '@scalar/openapi-parser': 0.29.1
+       '@scalar/openapi-types': 0.9.5
+       '@shikijs/transformers': 4.4.3
+@@ -25426,7 +25628,7 @@ snapshots:
+       '@types/mdast': 4.0.4
+       '@vercel/analytics': 2.0.1(@sveltejs/kit@2.49.2(@opentelemetry/api@1.9.1)(@sveltejs/vite-plugin-svelte@6.2.1(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@8.1.4(@types/node@24.10.4)(esbuild@0.28.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)))(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vite@8.1.4(@types/node@24.10.4)(esbuild@0.28.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)))(react@19.3.0)(svelte@5.56.9(@typescript-eslint/types@8.50.1))(vue@3.5.26(typescript@5.9.3))
+       ai: 7.0.97(zod@4.6.1)
+-      astro: 7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)
++      astro: 7.3.2(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@24.10.4)(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1)(jiti@2.7.0)(sass@1.97.1)(tsx@4.21.0)(yaml@2.9.0)
+       babel-plugin-react-compiler: 1.0.0
+       chokidar: 5.0.0
+       citty: 0.2.2
+@@ -25538,6 +25740,8 @@ snapshots:
+       - ws
+       - yaml
+ 
++  bmp-js@0.1.0: {}
++
+   body-parser@1.20.4:
+     dependencies:
+       bytes: 3.1.2
+@@ -28183,6 +28387,8 @@ snapshots:
+     dependencies:
+       safer-buffer: 2.1.2
+ 
++  idb-keyval@6.3.0: {}
++
+   ignore@4.0.6: {}
+ 
+   ignore@5.3.2: {}
+@@ -28353,6 +28559,8 @@ snapshots:
+     dependencies:
+       call-bound: 1.0.4
+ 
++  is-electron@2.2.2: {}
++
+   is-extendable@0.1.1: {}
+ 
+   is-extglob@2.1.1: {}
+@@ -28456,6 +28664,8 @@ snapshots:
+ 
+   is-unsafe@2.0.2: {}
+ 
++  is-url@1.2.4: {}
++
+   is-valid-domain@0.1.6:
+     dependencies:
+       punycode: 2.3.1
+@@ -30072,6 +30282,8 @@ snapshots:
+ 
+   openapi-types@12.1.3: {}
+ 
++  opencollective-postinstall@2.0.3: {}
++
+   option@0.2.4: {}
+ 
+   optionator@0.9.4:
+@@ -30327,10 +30539,21 @@ snapshots:
+ 
+   pathval@2.0.1: {}
+ 
++  pdf-lib@1.17.1:
++    dependencies:
++      '@pdf-lib/standard-fonts': 1.0.0
++      '@pdf-lib/upng': 1.0.1
++      pako: 1.0.11
++      tslib: 1.14.1
++
+   pdf-parse@1.1.4:
+     dependencies:
+       node-ensure: 0.0.0
+ 
++  pdfjs-dist@4.10.38:
++    optionalDependencies:
++      '@napi-rs/canvas': 0.1.65
++
+   perfect-debounce@2.1.0: {}
+ 
+   performance-now@2.1.0:
+@@ -30918,8 +31141,7 @@ snapshots:
+ 
+   regenerate@1.4.2: {}
+ 
+-  regenerator-runtime@0.13.11:
+-    optional: true
++  regenerator-runtime@0.13.11: {}
+ 
+   regex-recursion@5.1.1:
+     dependencies:
+@@ -32269,6 +32491,23 @@ snapshots:
+       minizlib: 3.1.0
+       yallist: 5.0.0
+ 
++  tesseract.js-core@5.1.1: {}
++
++  tesseract.js@5.1.1(encoding@0.1.13):
++    dependencies:
++      bmp-js: 0.1.0
++      idb-keyval: 6.3.0
++      is-electron: 2.2.2
++      is-url: 1.2.4
++      node-fetch: 2.7.0(encoding@0.1.13)
++      opencollective-postinstall: 2.0.3
++      regenerator-runtime: 0.13.11
++      tesseract.js-core: 5.1.1
++      wasm-feature-detect: 1.9.0
++      zlibjs: 0.3.1
++    transitivePeerDependencies:
++      - encoding
++
+   test-exclude@6.0.0:
+     dependencies:
+       '@istanbuljs/schema': 0.1.3
+@@ -32789,7 +33028,7 @@ snapshots:
+ 
+   unsplash-js@7.0.20: {}
+ 
+-  unstorage@1.17.5(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(ioredis@5.10.1):
++  unstorage@1.17.5(@vercel/functions@3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)))(idb-keyval@6.3.0)(ioredis@5.10.1):
+     dependencies:
+       anymatch: 3.1.3
+       chokidar: 5.0.0
+@@ -32801,6 +33040,7 @@ snapshots:
+       ufo: 1.6.4
+     optionalDependencies:
+       '@vercel/functions': 3.7.5(@aws-sdk/credential-provider-web-identity@3.958.0)(ws@8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6))
++      idb-keyval: 6.3.0
+       ioredis: 5.10.1
+ 
+   update-browserslist-db@1.2.3(browserslist@4.28.1):
+@@ -33329,6 +33569,8 @@ snapshots:
+     transitivePeerDependencies:
+       - debug
+ 
++  wasm-feature-detect@1.9.0: {}
++
+   weakmap-polyfill@2.0.4: {}
+ 
+   web-namespaces@2.0.1: {}
+@@ -33685,6 +33927,8 @@ snapshots:
+ 
+   zimmerframe@1.1.4: {}
+ 
++  zlibjs@0.3.1: {}
++
+   zod-openapi@5.4.5(zod@4.2.1):
+     dependencies:
+       zod: 4.2.1
+-- 
+2.43.0
+
