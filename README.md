@@ -63,4 +63,4 @@ pnpm install
 
 ## License
 
-ClassroomIO is AGPL-3.0, so these patches are shared under AGPL-3.0 as well.
+ClassroomIO is AGPL-3.0, so these patches are shared under AGPL-3.0 as well. See [LICENSE](LICENSE).
